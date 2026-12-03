@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -27,6 +28,7 @@ import {
 
 interface Props {
   onDemoModeChange?: (demo: boolean) => void
+  onPicnicStatusChange?: (status: string) => void
 }
 
 function generateRandomApiKey(): string {
@@ -94,9 +96,10 @@ function CollapsibleCard({
 
 type SectionKey = 'app' | 'picnic' | 'deals' | 'oidc' | 'llm' | 'mealie' | 'tesserae'
 
-export function SettingsPage({ onDemoModeChange }: Props) {
+export function SettingsPage({ onDemoModeChange, onPicnicStatusChange }: Props) {
   const [status, setStatus] = useState<SettingsStatus | null>(null)
   const [loading, setLoading] = useState(true)
+  const [showReloginForm, setShowReloginForm] = useState(false)
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null)
   const [openSections, setOpenSections] = useState<Record<SectionKey, boolean>>({
     app: false,
@@ -194,6 +197,10 @@ export function SettingsPage({ onDemoModeChange }: Props) {
         setScoringTargets(s.scoring_targets)
       }
       onDemoModeChange?.(s.demo_mode)
+      onPicnicStatusChange?.(s.picnic_status)
+      if (s.picnic_status === 'ok') {
+        setShowReloginForm(false)
+      }
       setCountry((s.picnic_country_code === 'NL' ? 'NL' : 'DE') as 'DE' | 'NL')
       setTwoFaStep(s.picnic_2fa_pending)
       setMealieUrl(s.mealie_url || '')
@@ -358,12 +365,12 @@ export function SettingsPage({ onDemoModeChange }: Props) {
     setDealsSaving(true)
     try {
       await api.updateDealsSettings({
-        radius_km: dealsRadius,
         transport_mode: dealsTransport,
         fuel_consumption: dealsConsumption,
         fuel_price_eur: dealsFuelPrice,
         hourly_time_value_eur: dealsTimeValue,
         default_shop_minutes: dealsShopMinutes,
+        ...(dealsPlz.trim() ? {} : { radius_km: dealsRadius }),
       })
       if (dealsPlz.trim()) {
         const res = await api.saveDealsLocation({
@@ -375,7 +382,7 @@ export function SettingsPage({ onDemoModeChange }: Props) {
         setDealsConfig(res.config)
         showMsg(
           'ok',
-          `Standort gespeichert (${res.config.postal_code}) · ${res.supermarkets.length} Märkte & ${res.total_brochures} Prospekte gefunden.`,
+          `Standort gespeichert (${res.config.postal_code}, ${res.config.radius_km} km) · ${res.supermarkets.length} Märkte & ${res.total_brochures} Prospekte gefunden.`,
         )
       } else {
         showMsg('ok', 'Gewichtungs-Einstellungen gespeichert.')
@@ -551,59 +558,88 @@ export function SettingsPage({ onDemoModeChange }: Props) {
           ) : (
             <>
               {status.picnic_has_token && (
-                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-[#FAF9F6] border border-[#E5E4DF] text-xs">
-                  <div className="flex items-center gap-2 text-zinc-700">
-                    <CheckCircle2 className="w-4 h-4 text-[#2E7D5B]" />
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border text-xs ${
+                    status.picnic_status === 'reauth_required' || status.picnic_status === 'auth_failed'
+                      ? 'bg-[#D97706]/10 border-[#D97706]/30 text-[#92400E]'
+                      : 'bg-[#FAF9F6] border-[#E5E4DF] text-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {status.picnic_status === 'reauth_required' ||
+                    status.picnic_status === 'auth_failed' ? (
+                      <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4 text-[#2E7D5B] shrink-0" />
+                    )}
                     <span>
-                      Sitzung gespeichert ({status.picnic_country_code} ·{' '}
-                      {status.picnic_username_masked || 'Konto'})
+                      {status.picnic_status === 'reauth_required'
+                        ? `Gespeicherte Sitzung abgelaufen (${status.picnic_country_code} · ${status.picnic_username_masked || 'Konto'}) – Picnic hat das Token abgelehnt, bitte unten per 2FA neu anmelden.`
+                        : status.picnic_status === 'auth_failed'
+                          ? `Anmeldung fehlgeschlagen (${status.picnic_country_code} · ${status.picnic_username_masked || 'Konto'}) – bitte erneut anmelden.`
+                          : `Sitzung aktiv & verbunden (${status.picnic_country_code} · ${status.picnic_username_masked || 'Konto'})`}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleDisconnect}
-                    className="inline-flex items-center gap-1 text-zinc-500 hover:text-red-600 cursor-pointer"
-                  >
-                    <Unplug className="w-3.5 h-3.5" />
-                    Trennen
-                  </button>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {status.picnic_status === 'ok' && (
+                      <button
+                        type="button"
+                        onClick={() => setShowReloginForm((v) => !v)}
+                        className="text-zinc-500 hover:text-[#18181B] underline cursor-pointer"
+                      >
+                        {showReloginForm ? 'Abbrechen' : 'Neu anmelden'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleDisconnect}
+                      className="inline-flex items-center gap-1 text-zinc-500 hover:text-red-600 cursor-pointer"
+                    >
+                      <Unplug className="w-3.5 h-3.5" />
+                      Trennen
+                    </button>
+                  </div>
                 </div>
               )}
 
-              <form onSubmit={handlePicnicLogin} className="space-y-3 max-w-md">
-                <div className="grid grid-cols-3 gap-2">
-                  <select
-                    value={country}
-                    onChange={(e) => setCountry(e.target.value as 'DE' | 'NL')}
-                    className="px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
-                  >
-                    <option value="DE">DE</option>
-                    <option value="NL">NL</option>
-                  </select>
+              {(!status.picnic_has_token ||
+                status.picnic_status !== 'ok' ||
+                showReloginForm) && (
+                <form onSubmit={handlePicnicLogin} className="space-y-3 max-w-md">
+                  <div className="grid grid-cols-3 gap-2">
+                    <select
+                      value={country}
+                      onChange={(e) => setCountry(e.target.value as 'DE' | 'NL')}
+                      className="px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+                    >
+                      <option value="DE">DE</option>
+                      <option value="NL">NL</option>
+                    </select>
+                    <input
+                      type="email"
+                      required
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      placeholder="Picnic E-Mail"
+                      className="col-span-2 px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6] focus:bg-white focus:outline-none"
+                    />
+                  </div>
                   <input
-                    type="email"
+                    type="password"
                     required
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    placeholder="Picnic E-Mail"
-                    className="col-span-2 px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6] focus:bg-white focus:outline-none"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Picnic Passwort (wird nicht gespeichert)"
+                    className="w-full px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6] focus:bg-white focus:outline-none"
                   />
-                </div>
-                <input
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Picnic Passwort (wird nicht gespeichert)"
-                  className="w-full px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6] focus:bg-white focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="w-full py-2 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-sm font-medium cursor-pointer"
-                >
-                  Schritt 1: Anmeldung starten
-                </button>
-              </form>
+                  <button
+                    type="submit"
+                    className="w-full py-2 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-sm font-medium cursor-pointer"
+                  >
+                    Schritt 1: Anmeldung starten
+                  </button>
+                </form>
+              )}
 
               {twoFaStep && (
                 <div className="pt-3 border-t border-[#ECEBE6] space-y-3 max-w-md">

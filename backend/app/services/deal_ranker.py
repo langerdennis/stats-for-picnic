@@ -82,9 +82,23 @@ def compute_deals_overview(db: Session) -> DealsOverviewResponse:
     raw_cfg = get_effective_deals_config(db)
     config = DealsConfigOut(**raw_cfg)  # type: ignore[arg-type]
 
-    stores = list(db.scalars(select(LocalSupermarket).order_by(LocalSupermarket.distance_km.asc())))
-    brochures = list(db.scalars(select(Brochure).order_by(Brochure.chain_label.asc())))
-    offers = list(db.scalars(select(BrochureOffer)))
+    all_stores = list(
+        db.scalars(select(LocalSupermarket).order_by(LocalSupermarket.distance_km.asc()))
+    )
+    stores = [
+        s
+        for s in all_stores
+        if s.distance_source == "manual" or s.distance_km <= config.radius_km + 0.05
+    ]
+    in_radius_chains = {s.chain for s in stores}
+    all_brochures = list(db.scalars(select(Brochure).order_by(Brochure.chain_label.asc())))
+    brochures = [
+        b
+        for b in all_brochures
+        if b.source_provider == "import" or not all_stores or b.chain in in_radius_chains
+    ]
+    visible_brochure_ids = {b.id for b in brochures}
+    offers = [o for o in db.scalars(select(BrochureOffer)) if o.brochure_id in visible_brochure_ids]
     matches = list(db.scalars(select(OfferMatch).where(OfferMatch.dismissed.is_(False))))
     products_map: dict[str, Product] = {p.picnic_id: p for p in db.scalars(select(Product))}
     providers = _load_provider_diagnostics(db)
@@ -122,6 +136,9 @@ def compute_deals_overview(db: Session) -> DealsOverviewResponse:
     brochures_by_chain: dict[str, list[Brochure]] = defaultdict(list)
     for b in brochures:
         brochures_by_chain[b.chain].append(b)
+    # Prefer localized kaufDA brochures first for direct branch viewer links
+    for b_list in brochures_by_chain.values():
+        b_list.sort(key=lambda b: (0 if b.source_provider == "kaufda" else 1, -b.offer_count))
 
     offers_by_id = {o.id: o for o in offers}
     offers_by_chain: dict[str, list[BrochureOffer]] = defaultdict(list)

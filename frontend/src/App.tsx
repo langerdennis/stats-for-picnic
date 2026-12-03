@@ -318,7 +318,12 @@ export default function App() {
             onCartCountChange={setCartCount}
           />
         )}
-        {tab === 'settings' && <SettingsPage onDemoModeChange={setDemoMode} />}
+        {tab === 'settings' && (
+          <SettingsPage
+            onDemoModeChange={setDemoMode}
+            onPicnicStatusChange={(st) => setPicnicReauth(st === 'reauth_required')}
+          />
+        )}
       </main>
 
       {/* Mobile Bottom Navigation (Cover Screens & Narrow Phones) */}

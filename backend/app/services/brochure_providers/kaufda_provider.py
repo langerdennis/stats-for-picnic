@@ -21,6 +21,7 @@ from app.services.geo_service import (
     PRIORITY_GROCERY_ORDER,
     chain_in_allowed,
     get_chain_label,
+    haversine_km,
     normalize_chain,
     resolve_chain_alias,
 )
@@ -70,10 +71,12 @@ _DEFAULT_SEARCH_CHAINS: tuple[str, ...] = (
     "penny",
     "netto",
     "aldi_nord",
+    "combi",
     "denns",
 )
 
-_MAX_SEARCH_CHAINS = 14
+_MAX_SEARCH_CHAINS = 20
+_MAX_BROCHURE_STORE_DIST_KM = 25.0
 
 
 def _parse_iso_date(raw: Any) -> date | None:
@@ -143,15 +146,41 @@ def _extract_offer_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _build_localized_viewer_url(
+    content_id: str,
+    *,
+    raw_url: Any = None,
+    target_lat: float | None = None,
+    target_lon: float | None = None,
+    target_zip: str | None = None,
+) -> str | None:
+    base = str(raw_url).strip() if raw_url else ""
+    if not base and content_id:
+        base = f"https://www.kaufda.de/webapp/viewer/{content_id}"
+    if not base:
+        return None
+    if "kaufda.de/webapp/viewer/" in base and target_lat is not None and target_lon is not None:
+        sep = "&" if "?" in base else "?"
+        qp = f"lat={target_lat:.4f}&lng={target_lon:.4f}"
+        if target_zip:
+            qp += f"&zip={target_zip}"
+        base = f"{base}{sep}{qp}"
+    return base[:500]
+
+
 def _parse_brochure_metadata(
     raw_items: list[dict[str, Any]],
     *,
     allowed_chains: set[str],
     lat: float | None = None,
+    lon: float | None = None,
+    postal_code: str = "",
+    store_locations: dict[str, tuple[str | None, float, float]] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Return (meta_by_content_id, primary_brochure_by_chain)."""
+    """Return (meta_by_content_id, primary_brochure_by_chain) preferring nearest local branches."""
     meta_by_id: dict[str, dict[str, Any]] = {}
     by_chain: dict[str, dict[str, Any]] = {}
+    best_rank_by_chain: dict[str, tuple[int, float, int]] = {}
 
     for idx, item in enumerate(raw_items):
         publisher = item.get("publisher") or item.get("retailer") or {}
@@ -173,13 +202,50 @@ def _parse_brochure_metadata(
             continue
 
         content_id = str(item.get("contentId") or item.get("id") or f"{chain}_{idx}").strip()
-        title = str(item.get("title") or f"{chain_label} Wochenprospekt").strip()[:250]
+        raw_title = str(item.get("title") or f"{chain_label} Wochenprospekt").strip()
         valid_from = _parse_iso_date(item.get("validFrom"))
         valid_until = _parse_iso_date(item.get("validUntil"))
 
-        viewer_url = item.get("viewerUrl") or item.get("url")
-        if not viewer_url and content_id and not content_id.startswith(f"{chain}_"):
-            viewer_url = f"https://www.kaufda.de/webapp/viewer/{content_id}"
+        # Determine reference coordinate: prefer discovered local store for this chain, else user coords
+        store_loc = (store_locations or {}).get(chain)
+        ref_zip = (store_loc[0] if store_loc and store_loc[0] else None) or postal_code or None
+        ref_lat = store_loc[1] if store_loc else lat
+        ref_lon = store_loc[2] if store_loc else lon
+
+        closest_store = item.get("closestStore") if isinstance(item.get("closestStore"), dict) else None
+        cs_lat = closest_store.get("latitude") if closest_store else None
+        cs_lon = closest_store.get("longitude") if closest_store else None
+        cs_city = str(closest_store.get("city") or "").strip() if closest_store else ""
+        cs_zip = str(closest_store.get("zip") or "").strip() if closest_store else ""
+
+        branch_dist_km: float | None = None
+        if cs_lat is not None and cs_lon is not None and ref_lat is not None and ref_lon is not None:
+            branch_dist_km = haversine_km(ref_lat, ref_lon, float(cs_lat), float(cs_lon))
+
+        # Ignore brochures explicitly tied to a distant branch (> 25 km from local store/user)
+        if branch_dist_km is not None and branch_dist_km > _MAX_BROCHURE_STORE_DIST_KM:
+            continue
+
+        # Target coords for viewer URL: exact nearby closestStore when close, else local store / rounded user coords
+        viewer_lat = float(cs_lat) if (cs_lat is not None and branch_dist_km is not None) else ref_lat
+        viewer_lon = float(cs_lon) if (cs_lon is not None and branch_dist_km is not None) else ref_lon
+        viewer_zip = cs_zip or ref_zip
+
+        raw_viewer = item.get("viewerUrl") or item.get("url")
+        cid_for_url = "" if content_id.startswith(f"{chain}_") else content_id
+        viewer_url = _build_localized_viewer_url(
+            cid_for_url,
+            raw_url=raw_viewer,
+            target_lat=viewer_lat,
+            target_lon=viewer_lon,
+            target_zip=viewer_zip,
+        )
+
+        # Annotate generic regional titles (e.g. "Dein Markt", "Aktuelle Angebote") with local branch city
+        title = raw_title
+        if cs_city and cs_city.lower() not in raw_title.lower() and len(raw_title) < 60:
+            title = f"{raw_title} · {cs_city}"
+        title = title[:250]
 
         cover = None
         header = item.get("header")
@@ -198,13 +264,28 @@ def _parse_brochure_metadata(
             "title": title,
             "valid_from": valid_from,
             "valid_until": valid_until,
-            "viewer_url": str(viewer_url)[:500] if viewer_url else None,
+            "viewer_url": viewer_url,
             "cover_image_url": str(cover)[:500] if cover else None,
+            "branch_dist_km": branch_dist_km,
         }
-        meta_by_id[content_id] = meta
+        if content_id not in meta_by_id or (
+            meta_by_id[content_id].get("branch_dist_km") is None and branch_dist_km is not None
+        ):
+            meta_by_id[content_id] = meta
         if item.get("id") is not None:
-            meta_by_id[str(item["id"])] = meta
-        if chain not in by_chain:
+            legacy_key = str(item["id"])
+            if legacy_key not in meta_by_id or (
+                meta_by_id[legacy_key].get("branch_dist_km") is None and branch_dist_km is not None
+            ):
+                meta_by_id[legacy_key] = meta
+
+        # Rank primary brochure per chain:
+        # 1) Has a verified local closestStore (0 = yes, 1 = no)
+        # 2) Closest branch distance in km
+        # 3) Original order (keeps weekly main brochure ahead of secondary promo leaflets at same store)
+        rank = (0 if branch_dist_km is not None else 1, round(branch_dist_km or 999.0, 2), idx)
+        if chain not in best_rank_by_chain or rank < best_rank_by_chain[chain]:
+            best_rank_by_chain[chain] = rank
             by_chain[chain] = meta
 
     return meta_by_id, by_chain
@@ -470,6 +551,7 @@ class KaufdaProvider(BrochureProvider):
         lat: float,
         lon: float,
         chains: list[str],
+        store_locations: dict[str, tuple[str | None, float, float]] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> ProviderFetchResult:
         # Round coordinates to ~1.1 km precision for privacy
@@ -513,21 +595,28 @@ class KaufdaProvider(BrochureProvider):
                 )
 
             brochure_meta_by_id, primary_by_chain = _parse_brochure_metadata(
-                raw_brochures, allowed_chains=allowed, lat=lat
+                raw_brochures,
+                allowed_chains=allowed,
+                lat=lat,
+                lon=lon,
+                postal_code=postal_code,
+                store_locations=store_locations,
             )
 
             # 2) Fetch current offers per local supermarket chain via /api/search (concurrent, bounded)
             queries = _select_search_queries(chains, set(primary_by_chain.keys()))
             sem = asyncio.Semaphore(5)
 
-            async def _fetch_query(query: str) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+            async def _fetch_query(
+                query: str, q_lat: float, q_lon: float
+            ) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
                 async with sem:
                     try:
                         resp = await http.get(
                             KAUFDA_SEARCH_URL,
                             params={
-                                "lat": f"{r_lat:.2f}",
-                                "lng": f"{r_lon:.2f}",
+                                "lat": f"{round(q_lat, 2):.2f}",
+                                "lng": f"{round(q_lon, 2):.2f}",
                                 "query": query,
                                 "offset": "0",
                                 "limit": "100",
@@ -542,7 +631,7 @@ class KaufdaProvider(BrochureProvider):
                         logger.info("kaufDA search query '%s' failed: %s", query, exc)
                     return False, [], []
 
-            search_results = await asyncio.gather(*(_fetch_query(q) for q in queries))
+            search_results = await asyncio.gather(*(_fetch_query(q, r_lat, r_lon) for q in queries))
             any_search_blocked = False
             for q_blocked, q_brochures, q_offers in search_results:
                 if q_blocked:
@@ -557,9 +646,13 @@ class KaufdaProvider(BrochureProvider):
                     message="kaufDA blockiert automatisierte Abrufe (HTTP 403/429). Bitte später erneut versuchen oder Angebote manuell importieren.",
                 )
 
-            # Re-parse combined brochure metadata so search-returned brochures fill in dates/URLs
             brochure_meta_by_id, primary_by_chain = _parse_brochure_metadata(
-                raw_brochures, allowed_chains=allowed, lat=lat
+                raw_brochures,
+                allowed_chains=allowed,
+                lat=lat,
+                lon=lon,
+                postal_code=postal_code,
+                store_locations=store_locations,
             )
             offers_by_chain = parse_kaufda_offers(
                 raw_offers,
@@ -567,6 +660,52 @@ class KaufdaProvider(BrochureProvider):
                 brochure_meta_by_id=brochure_meta_by_id,
                 lat=lat,
             )
+
+            # 3) Retry zero-offer discovered chains at their own store coordinates (e.g. Combi in adjacent PLZ)
+            if store_locations and not any_search_blocked:
+                retry_tasks = []
+                for chain in chains:
+                    if offers_by_chain.get(chain):
+                        continue
+                    q = _CHAIN_SEARCH_QUERIES.get(chain)
+                    s_loc = store_locations.get(chain)
+                    if not q or not s_loc:
+                        continue
+                    s_zip, s_lat, s_lon = s_loc
+                    if haversine_km(lat, lon, s_lat, s_lon) < 0.8 and (
+                        not s_zip or s_zip == postal_code
+                    ):
+                        continue
+                    retry_tasks.append((q, s_zip or postal_code, s_lat, s_lon))
+
+                if retry_tasks:
+                    retry_results = await asyncio.gather(
+                        *(_fetch_query(q, s_lat, s_lon) for q, _sz, s_lat, s_lon in retry_tasks[:6])
+                    )
+                    added_any = False
+                    for _blocked, q_brochures, q_offers in retry_results:
+                        if q_brochures:
+                            raw_brochures.extend(q_brochures)
+                            added_any = True
+                        if q_offers:
+                            raw_offers.extend(q_offers)
+                            added_any = True
+                    if added_any:
+                        brochure_meta_by_id, primary_by_chain = _parse_brochure_metadata(
+                            raw_brochures,
+                            allowed_chains=allowed,
+                            lat=lat,
+                            lon=lon,
+                            postal_code=postal_code,
+                            store_locations=store_locations,
+                        )
+                        offers_by_chain = parse_kaufda_offers(
+                            raw_offers,
+                            allowed_chains=allowed,
+                            brochure_meta_by_id=brochure_meta_by_id,
+                            lat=lat,
+                        )
+
             brochures = build_kaufda_brochures(primary_by_chain, offers_by_chain)
 
             total_offers = sum(len(b.offers) for b in brochures)

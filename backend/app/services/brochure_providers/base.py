@@ -216,6 +216,7 @@ class BrochureProvider(ABC):
         lat: float,
         lon: float,
         chains: list[str],
+        store_locations: dict[str, tuple[str | None, float, float]] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> ProviderFetchResult:
         """Fetch current brochures & offers near the given location."""

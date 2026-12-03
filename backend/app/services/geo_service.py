@@ -66,14 +66,28 @@ PRIORITY_GROCERY_ORDER: tuple[str, ...] = (
     "kaufland",
     "penny",
     "netto",
+    "combi",
+    "famila",
     "norma",
     "globus",
     "hit",
     "denns",
     "alnatura",
     "tegut",
-    "famila",
-    "combi",
+)
+
+# B2B / wholesale names that must NOT be grouped into consumer retail chains (e.g. EDEKA Foodservice)
+_WHOLESALE_EXCLUSION_PATTERNS: tuple[str, ...] = (
+    "foodservice",
+    "handelshof",
+    "großmarkt",
+    "grossmarkt",
+    "c+c",
+    "c&c",
+    "cash & carry",
+    "cash and carry",
+    "metro gastro",
+    "selgros",
 )
 
 # Well-known major German food supermarket chains prioritized for brochure lookups
@@ -115,6 +129,12 @@ def normalize_chain(name: str | None, brand: str | None = None) -> tuple[str, st
     """Map an arbitrary store/advertiser name to (chain_key, chain_label, default_shop_minutes)."""
     combined = f" {(brand or '').strip()} {(name or '').strip()} ".lower()
     combined = re.sub(r"\s+", " ", combined)
+
+    # Do not map B2B wholesale chains (e.g. "EDEKA Foodservice", "Handelshof") to consumer supermarkets
+    if any(pat in combined for pat in _WHOLESALE_EXCLUSION_PATTERNS):
+        clean_ws = (brand or name or "Großhandel").strip()
+        slug_ws = re.sub(r"[^a-z0-9]+", "_", clean_ws.lower()).strip("_") or "wholesale"
+        return f"wholesale_{slug_ws}"[:48], clean_ws[:120], 30
 
     # Exact short brand checks first (e.g. "dm", "hit")
     stripped_brand = (brand or name or "").strip().lower()

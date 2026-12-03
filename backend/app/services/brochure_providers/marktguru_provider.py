@@ -90,7 +90,7 @@ _CHAIN_APP_LABELS: dict[str, str] = {
     "netto": "Netto App",
 }
 
-_MAX_SEARCH_CHAINS = 14
+_MAX_SEARCH_CHAINS = 20
 
 
 def _get_marktguru_headers() -> dict[str, str]:
@@ -372,6 +372,7 @@ class MarktguruProvider(BrochureProvider):
         lat: float,
         lon: float,
         chains: list[str],
+        store_locations: dict[str, tuple[str | None, float, float]] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> ProviderFetchResult:
         allowed = set(chains)
@@ -385,7 +386,7 @@ class MarktguruProvider(BrochureProvider):
             keys_refreshed = False
             sem = asyncio.Semaphore(5)
 
-            async def _fetch_term(term: str) -> tuple[bool, list[dict[str, Any]]]:
+            async def _fetch_term(term: str, zip_code: str) -> tuple[bool, list[dict[str, Any]]]:
                 nonlocal headers, keys_refreshed
                 async with sem:
                     params = {
@@ -393,7 +394,7 @@ class MarktguruProvider(BrochureProvider):
                         "limit": "100",
                         "offset": "0",
                         "q": term,
-                        "zipCode": postal_code,
+                        "zipCode": zip_code,
                     }
                     try:
                         resp = await http.get(MARKTGURU_OFFERS_URL, params=params, headers=headers)
@@ -414,10 +415,10 @@ class MarktguruProvider(BrochureProvider):
                             if isinstance(items, list):
                                 return False, items
                     except (httpx.HTTPError, ValueError) as exc:
-                        logger.info("Marktguru query '%s' failed: %s", term, exc)
+                        logger.info("Marktguru query '%s' (PLZ %s) failed: %s", term, zip_code, exc)
                     return False, []
 
-            query_results = await asyncio.gather(*(_fetch_term(q) for q in queries))
+            query_results = await asyncio.gather(*(_fetch_term(q, postal_code) for q in queries))
             all_results: list[dict[str, Any]] = []
             blocked = False
             for q_blocked, items in query_results:
@@ -433,6 +434,34 @@ class MarktguruProvider(BrochureProvider):
                 )
 
             brochures = parse_marktguru_results(all_results, allowed, lat=lat)
+
+            # Retry zero-offer discovered chains with that store's own postal code (e.g. Combi in adjacent PLZ)
+            if store_locations and not blocked:
+                found_chains = {b.chain for b in brochures if b.offers}
+                retry_pairs: list[tuple[str, str]] = []
+                for chain in chains:
+                    if chain in found_chains:
+                        continue
+                    q = _CHAIN_SEARCH_QUERIES.get(chain)
+                    s_loc = store_locations.get(chain)
+                    if not q or not s_loc:
+                        continue
+                    s_zip = (s_loc[0] or "").strip()
+                    if s_zip and s_zip != postal_code:
+                        retry_pairs.append((q, s_zip))
+
+                if retry_pairs:
+                    retry_results = await asyncio.gather(
+                        *(_fetch_term(q, s_zip) for q, s_zip in retry_pairs[:6])
+                    )
+                    added = False
+                    for _b, items in retry_results:
+                        if items:
+                            all_results.extend(items)
+                            added = True
+                    if added:
+                        brochures = parse_marktguru_results(all_results, allowed, lat=lat)
+
             total_offers = sum(len(b.offers) for b in brochures)
             if not brochures:
                 return ProviderFetchResult(

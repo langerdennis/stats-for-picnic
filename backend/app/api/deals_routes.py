@@ -16,6 +16,7 @@ from app.schemas import (
 from app.services.deal_ranker import compute_deals_overview, list_brochure_offers
 from app.services.deals_service import (
     DealsServiceError,
+    apply_radius_change,
     configure_deals_location,
     import_manual_offers,
     sync_brochures_and_match,
@@ -27,7 +28,6 @@ from app.services.settings_store import (
     KEY_DEALS_FUEL_PRICE_EUR,
     KEY_DEALS_INCLUDE_APP_PRICES,
     KEY_DEALS_MINUTES_PER_ITEM,
-    KEY_DEALS_RADIUS_KM,
     KEY_DEALS_TIME_VALUE_EUR_H,
     KEY_DEALS_TRANSPORT_MODE,
     KEY_DEALS_USE_CART_BOOST,
@@ -93,12 +93,10 @@ async def trigger_deals_sync(db: Session = Depends(get_db)) -> DealsOverviewResp
 
 
 @router.patch("/settings", response_model=DealsOverviewResponse)
-def update_deals_settings(
+async def update_deals_settings(
     body: DealsWeightingPatchRequest,
     db: Session = Depends(get_db),
 ) -> DealsOverviewResponse:
-    if body.radius_km is not None:
-        set_setting(db, KEY_DEALS_RADIUS_KM, f"{body.radius_km:.1f}")
     if body.transport_mode is not None:
         set_setting(db, KEY_DEALS_TRANSPORT_MODE, body.transport_mode)
     if body.fuel_consumption is not None:
@@ -117,6 +115,11 @@ def update_deals_settings(
         set_setting(db, KEY_DEALS_INCLUDE_APP_PRICES, "true" if body.include_app_prices else "false")
     if body.use_cart_boost is not None:
         set_setting(db, KEY_DEALS_USE_CART_BOOST, "true" if body.use_cart_boost else "false")
+    if body.radius_km is not None:
+        try:
+            await apply_radius_change(db, body.radius_km)
+        except (GeoServiceError, DealsServiceError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return compute_deals_overview(db)
 
 

@@ -320,7 +320,10 @@ async def test_kaufda_and_marktguru_providers_mocked() -> None:
         )
         assert k_res.status == "ok"
         assert len(k_res.brochures) == 1
-        assert k_res.brochures[0].viewer_url == "https://www.kaufda.de/webapp/viewer/b-uuid-lidl"
+        assert (
+            k_res.brochures[0].viewer_url
+            == "https://www.kaufda.de/webapp/viewer/b-uuid-lidl?lat=50.9375&lng=6.9603&zip=50667"
+        )
         assert len(k_res.brochures[0].offers) == 1
         offer = k_res.brochures[0].offers[0]
         assert offer.title == "Arla Skyr Natur 500 g"
@@ -488,3 +491,121 @@ def test_deals_api_demo_overview_weighting_and_interactions(client: TestClient) 
     assert resp_import.status_code == 200
     imported = resp_import.json()
     assert any(b["chain"] == "penny" for b in imported["brochures"])
+
+    # Shrinking radius immediately removes distant stores (Demo stores are at 1.9, 2.8, 3.9, 4.8, 7.4 km)
+    resp_small = client.patch("/api/v1/deals/settings", json={"radius_km": 3.0})
+    assert resp_small.status_code == 200
+    small_data = resp_small.json()
+    assert small_data["config"]["radius_km"] == 3.0
+    non_manual = [s for s in small_data["supermarkets"] if s["distance_source"] != "manual"]
+    assert len(non_manual) == 2
+    assert all(s["distance_km"] <= 3.05 for s in non_manual)
+
+    # Expanding radius restores all 5 demo stores
+    resp_wide = client.patch("/api/v1/deals/settings", json={"radius_km": 10.0})
+    assert resp_wide.status_code == 200
+    wide_non_manual = [
+        s for s in resp_wide.json()["supermarkets"] if s["distance_source"] != "manual"
+    ]
+    assert len(wide_non_manual) == 5
+
+
+@pytest.mark.asyncio
+async def test_nearest_branch_brochure_selection_and_adjacent_plz_combi_retry() -> None:
+    # Wholesale B2B must not map to consumer EDEKA
+    ws_chain, _, _ = normalize_chain("EDEKA Foodservice Handelshof", "EDEKA Foodservice")
+    assert ws_chain != "edeka"
+    assert ws_chain.startswith("wholesale_")
+
+    # kaufDA: pick closest REWE brochure (1 km) over earlier distant REWE brochure (40 km) + localize URL
+    with respx.mock:
+        respx.get(KAUFDA_SHELF_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "contents": [
+                        {
+                            "contentType": "brochure",
+                            "content": {
+                                "contentId": "far-rewe-uuid",
+                                "title": "Dein Markt",
+                                "publisher": {"name": "REWE"},
+                                "closestStore": {
+                                    "latitude": 52.35,
+                                    "longitude": 7.90,
+                                    "zip": "49074",
+                                    "city": "Osnabrück",
+                                },
+                            },
+                        },
+                        {
+                            "contentType": "brochure",
+                            "content": {
+                                "contentId": "near-rewe-uuid",
+                                "title": "Dein Markt",
+                                "publisher": {"name": "REWE"},
+                                "closestStore": {
+                                    "latitude": 51.961,
+                                    "longitude": 7.628,
+                                    "zip": "48143",
+                                    "city": "Münster",
+                                },
+                            },
+                        },
+                    ]
+                },
+            )
+        )
+        respx.get(KAUFDA_SEARCH_URL).mock(return_value=httpx.Response(200, json={"searchResults": {"contents": {"brochures": [], "offers": []}}}))
+        k_res = await KaufdaProvider().fetch(
+            postal_code="48143",
+            lat=51.9613,
+            lon=7.6264,
+            chains=["rewe"],
+            store_locations={"rewe": ("48143", 51.9610, 7.6280)},
+        )
+        assert len(k_res.brochures) == 1
+        b = k_res.brochures[0]
+        assert b.external_id == "kaufda:near-rewe-uuid"
+        assert "Münster" in b.title
+        assert b.viewer_url is not None
+        assert "near-rewe-uuid" in b.viewer_url
+        assert "lat=51.9610" in b.viewer_url
+        assert "zip=48143" in b.viewer_url
+
+    # Marktguru: Combi returns 0 offers for user PLZ 48653, retries with Combi store PLZ 48249
+    with respx.mock:
+        respx.get(MARKTGURU_OFFERS_URL, params__contains={"zipCode": "48653"}).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        respx.get(MARKTGURU_OFFERS_URL, params__contains={"zipCode": "48249"}).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 7711,
+                            "price": 1.49,
+                            "oldPrice": 2.29,
+                            "volume": 0.5,
+                            "quantity": 1,
+                            "unit": {"shortName": "kg"},
+                            "product": {"name": "Bio Brokkoli"},
+                            "advertisers": [{"name": "Combi", "uniqueName": "combi"}],
+                        }
+                    ]
+                },
+            )
+        )
+        m_res = await MarktguruProvider().fetch(
+            postal_code="48653",
+            lat=51.94,
+            lon=7.17,
+            chains=["combi"],
+            store_locations={"combi": ("48249", 51.8275, 7.2777)},
+        )
+        assert m_res.status == "ok"
+        assert len(m_res.brochures) == 1
+        assert m_res.brochures[0].chain == "combi"
+        assert len(m_res.brochures[0].offers) == 1
+

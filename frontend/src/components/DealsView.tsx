@@ -422,8 +422,8 @@ export function DealsView() {
               </label>
               <input
                 type="range"
-                min={2}
-                max={20}
+                min={1}
+                max={25}
                 step={1}
                 value={radiusKm}
                 onChange={(e) => setRadiusKm(Number(e.target.value))}
@@ -508,7 +508,26 @@ export function DealsView() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-[#FAF9F6] border border-[#ECEBE6] rounded-xl p-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 bg-[#FAF9F6] border border-[#ECEBE6] rounded-xl p-3">
+              <div>
+                <div className="flex justify-between text-[11px] font-medium text-zinc-700 mb-1">
+                  <span>Suchradius</span>
+                  <span className="tabular-nums font-semibold">{radiusKm} km</span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={25}
+                  step={1}
+                  value={radiusKm}
+                  onChange={(e) => setRadiusKm(Number(e.target.value))}
+                  onMouseUp={() => void patchWeights({ radius_km: radiusKm })}
+                  onTouchEnd={() => void patchWeights({ radius_km: radiusKm })}
+                  className="w-full accent-[#2E7D5B]"
+                />
+                <div className="text-[10px] text-zinc-400">Verkleinert/erweitert Märkte direkt</div>
+              </div>
+
               <div>
                 <div className="flex justify-between text-[11px] font-medium text-zinc-700 mb-1">
                   <span>Zeitwert (Einkaufsdauer)</span>

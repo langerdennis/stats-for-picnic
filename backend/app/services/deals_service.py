@@ -320,10 +320,8 @@ async def configure_deals_location(
         set_setting(db, KEY_DEALS_CITY, city.strip() or DEMO_CITY)
         set_setting(db, KEY_DEALS_LAT, str(DEMO_ORIGIN_LAT))
         set_setting(db, KEY_DEALS_LON, str(DEMO_ORIGIN_LON))
-        set_setting(db, KEY_DEALS_RADIUS_KM, str(radius_km))
-        demo_stores = [s for s in get_demo_supermarkets() if s.distance_km <= radius_km + 0.5]
-        if not demo_stores:
-            demo_stores = get_demo_supermarkets()[:2]
+        set_setting(db, KEY_DEALS_RADIUS_KM, f"{radius_km:.1f}")
+        demo_stores = [s for s in get_demo_supermarkets() if s.distance_km <= radius_km + 0.05]
         _upsert_supermarkets(db, demo_stores, replace_existing=True)
         if sync_brochures:
             await sync_brochures_and_match(db, client=client)
@@ -352,15 +350,29 @@ async def configure_deals_location(
     )
     if stores:
         stores = await enrich_with_osrm_routes(loc.lat, loc.lon, stores, client=client)
+        # Strictly enforce user's chosen radius on actual road distance
+        stores = [s for s in stores if s.distance_km <= radius_km + 0.05]
     _upsert_supermarkets(db, stores, replace_existing=True)
 
-    # Clear cached online brochures from previous city when postal code changes
+    # Clear stale cached online brochures when postal code changes or chains drop out of radius
+    remaining_chains = {s.chain for s in stores}
     if prev_plz and prev_plz != loc.postal_code:
+        db.execute(delete(Brochure).where(Brochure.source_provider.in_({"kaufda", "marktguru"})))
+        db.commit()
+    elif remaining_chains:
+        db.execute(
+            delete(Brochure).where(
+                Brochure.source_provider.in_({"kaufda", "marktguru"}),
+                Brochure.chain.notin_(remaining_chains),
+            )
+        )
+        db.commit()
+    else:
         db.execute(delete(Brochure).where(Brochure.source_provider.in_({"kaufda", "marktguru"})))
         db.commit()
 
     sync_info: dict[str, object] = {}
-    if sync_brochures:
+    if sync_brochures and stores:
         sync_info = await sync_brochures_and_match(db, client=client)
 
     return {
@@ -370,6 +382,58 @@ async def configure_deals_location(
         "supermarkets_found": len(stores),
         **sync_info,
     }
+
+
+async def apply_radius_change(
+    db: Session,
+    new_radius_km: float,
+    *,
+    client: httpx.AsyncClient | None = None,
+) -> None:
+    """Apply a live radius update: immediately prune stores when shrinking, or re-discover when widening."""
+    cfg = get_effective_deals_config(db)
+    old_radius_km = float(cfg["radius_km"])  # type: ignore[arg-type]
+    set_setting(db, KEY_DEALS_RADIUS_KM, f"{new_radius_km:.1f}")
+
+    if not cfg["configured"]:
+        return
+
+    if is_demo_mode(db):
+        demo_stores = [s for s in get_demo_supermarkets() if s.distance_km <= new_radius_km + 0.05]
+        _upsert_supermarkets(db, demo_stores, replace_existing=True)
+        return
+
+    if new_radius_km <= old_radius_km + 0.05:
+        # Shrinking radius: immediately remove non-manual stores outside the new radius & stale brochures
+        db.execute(
+            delete(LocalSupermarket).where(
+                LocalSupermarket.distance_source != "manual",
+                LocalSupermarket.distance_km > new_radius_km + 0.05,
+            )
+        )
+        db.flush()
+        remaining_chains = {s.chain for s in db.scalars(select(LocalSupermarket))}
+        if remaining_chains:
+            db.execute(
+                delete(Brochure).where(
+                    Brochure.source_provider.in_({"kaufda", "marktguru"}),
+                    Brochure.chain.notin_(remaining_chains),
+                )
+            )
+        else:
+            db.execute(delete(Brochure).where(Brochure.source_provider.in_({"kaufda", "marktguru"})))
+        db.commit()
+    else:
+        # Expanding radius: re-discover newly reachable supermarkets & brochures
+        await configure_deals_location(
+            db,
+            postal_code=str(cfg["postal_code"]),
+            street=str(cfg["street"]),
+            city=str(cfg["city"]),
+            radius_km=new_radius_km,
+            sync_brochures=True,
+            client=client,
+        )
 
 
 async def sync_brochures_and_match(
@@ -389,7 +453,11 @@ async def sync_brochures_and_match(
 
         if is_demo_mode(db):
             if not list(db.scalars(select(LocalSupermarket))):
-                _upsert_supermarkets(db, get_demo_supermarkets(), replace_existing=True)
+                radius_km = float(cfg["radius_km"])  # type: ignore[arg-type]
+                demo_stores = [
+                    s for s in get_demo_supermarkets() if s.distance_km <= radius_km + 0.05
+                ]
+                _upsert_supermarkets(db, demo_stores, replace_existing=True)
             demo_res = get_demo_brochures_result()
             b_cnt, o_cnt = _persist_brochures(db, demo_res.brochures, replace_providers={"demo"})
             _save_provider_diagnostics(db, [demo_res])
@@ -413,6 +481,10 @@ async def sync_brochures_and_match(
             )
         )
         chains = list(dict.fromkeys(s.chain for s in stores))
+        store_locations: dict[str, tuple[str | None, float, float]] = {}
+        for s in stores:
+            store_locations.setdefault(s.chain, (s.postal_code, s.lat, s.lon))
+
         postal_code = str(cfg["postal_code"])
         lat = float(cfg["lat"])  # type: ignore[arg-type]
         lon = float(cfg["lon"])  # type: ignore[arg-type]
@@ -426,6 +498,7 @@ async def sync_brochures_and_match(
                         lat=lat,
                         lon=lon,
                         chains=chains,
+                        store_locations=store_locations,
                         client=client,
                     )
                     for provider in providers
