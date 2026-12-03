@@ -93,7 +93,7 @@ export function DealsView() {
   const [offersLoading, setOffersLoading] = useState(false)
   const [offerQuery, setOfferQuery] = useState('')
   const [offerChain, setOfferChain] = useState('all')
-  const [onlyMatched, setOnlyMatched] = useState(true)
+  const [onlyMatched, setOnlyMatched] = useState(false)
   const [onlyHealthy, setOnlyHealthy] = useState(false)
   const [hideAppOnly, setHideAppOnly] = useState(false)
 
@@ -160,7 +160,15 @@ export function DealsView() {
       void loadOffers()
     }, 150)
     return () => clearTimeout(timer)
-  }, [section, offerQuery, offerChain, onlyMatched, onlyHealthy, hideAppOnly])
+  }, [section, offerQuery, offerChain, onlyMatched, onlyHealthy, hideAppOnly, data?.total_offers, data?.total_matches])
+
+  const openChainOffers = (chain: string) => {
+    setOfferChain(chain)
+    setOfferQuery('')
+    setOnlyMatched(false)
+    setOnlyHealthy(false)
+    setSection('offers')
+  }
 
   const handleSaveLocation = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -178,7 +186,7 @@ export function DealsView() {
       syncDraftsFromData(res)
       setLocationOpen(false)
       showToast(
-        `${res.supermarkets.length} Märkte & ${res.total_brochures} Prospekte für PLZ ${res.config.postal_code} geladen`,
+        `${res.supermarkets.length} Märkte · ${res.total_brochures} Prospekte · ${res.total_offers} Angebote für PLZ ${res.config.postal_code} geladen`,
       )
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Standort konnte nicht gespeichert werden')
@@ -833,6 +841,7 @@ export function DealsView() {
                           <Clock className="w-3 h-3" />
                           {Math.round(store.total_duration_minutes)} Min.
                         </span>
+                        <span>· {store.total_offer_count} Angebote</span>
                         <span>· {store.matched_product_count} Treffer</span>
                       </div>
                     </div>
@@ -890,6 +899,16 @@ export function DealsView() {
                           />
                           <span>Min.</span>
                         </label>
+                        {store.total_offer_count > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openChainOffers(store.chain)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#E5E4DF] text-[11px] font-medium text-[#18181B] hover:bg-zinc-100 cursor-pointer"
+                          >
+                            <Tag className="w-3 h-3 text-[#2E7D5B]" />
+                            {store.total_offer_count} Angebote
+                          </button>
+                        )}
                         {store.brochure_url && (
                           <a
                             href={store.brochure_url}
@@ -913,9 +932,21 @@ export function DealsView() {
 
                     {/* Matched Offers for this Store */}
                     {store.top_matches.length === 0 ? (
-                      <div className="text-xs text-zinc-500 bg-white border border-[#E5E4DF] rounded-xl p-3">
-                        Für {store.chain_label} wurden aktuell keine Angebote gefunden, die zu deiner
-                        Picnic-Kaufhistorie passen.
+                      <div className="text-xs text-zinc-500 bg-white border border-[#E5E4DF] rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {store.total_offer_count > 0
+                            ? `Für ${store.chain_label} sind ${store.total_offer_count} Prospekt-Angebote geladen, aber noch keine direkten Treffer zu deiner Picnic-Kaufhistorie.`
+                            : `Für ${store.chain_label} wurden aktuell keine Angebote gefunden, die zu deiner Picnic-Kaufhistorie passen.`}
+                        </span>
+                        {store.total_offer_count > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => openChainOffers(store.chain)}
+                            className="text-[11px] font-semibold text-[#2E7D5B] hover:underline cursor-pointer shrink-0"
+                          >
+                            Alle {store.total_offer_count} Angebote ansehen →
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -1022,12 +1053,16 @@ export function DealsView() {
                   </div>
 
                   <div className="pt-2 border-t border-[#ECEBE6] flex items-center justify-between gap-2">
-                    <div className="text-xs text-zinc-600 tabular-nums">
+                    <button
+                      type="button"
+                      onClick={() => openChainOffers(b.chain)}
+                      className="text-xs text-zinc-600 hover:text-[#18181B] tabular-nums cursor-pointer text-left"
+                    >
                       <strong>{b.offer_count}</strong> Angebote ·{' '}
                       <span className="text-[#2E7D5B] font-medium">
                         {b.matched_offer_count} passend
                       </span>
-                    </div>
+                    </button>
                     {b.viewer_url && (
                       <a
                         href={b.viewer_url}
@@ -1092,7 +1127,7 @@ export function DealsView() {
                   type="text"
                   value={offerQuery}
                   onChange={(e) => setOfferQuery(e.target.value)}
-                  placeholder="Prospekt-Angebote durchsuchen (z. B. Skyr, Brokkoli, Lachs…)"
+                  placeholder="Prospekt-Angebote durchsuchen (z. B. Milch, Käse, Kaffee, Skyr…)"
                   className="w-full pl-8 pr-3 py-2 rounded-xl border border-[#E5E4DF] bg-[#FAF9F6] text-xs focus:outline-none focus:border-[#2E7D5B]"
                 />
               </div>
@@ -1113,35 +1148,58 @@ export function DealsView() {
               </select>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { label: 'Nur passend zu mir', active: onlyMatched, toggle: () => setOnlyMatched((v) => !v) },
-                  { label: 'Gesund & Proteinreich', active: onlyHealthy, toggle: () => setOnlyHealthy((v) => !v) },
-                  { label: 'Ohne App-Zwang', active: hideAppOnly, toggle: () => setHideAppOnly((v) => !v) },
-                ] as const
-              ).map((chip) => (
-                <button
-                  key={chip.label}
-                  type="button"
-                  onClick={chip.toggle}
-                  className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
-                    chip.active
-                      ? 'bg-[#2E7D5B] text-white border-[#2E7D5B]'
-                      : 'bg-[#FAF9F6] text-zinc-600 border-[#E5E4DF] hover:bg-zinc-100'
-                  }`}
-                >
-                  {chip.label}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { label: 'Nur passend zu mir', active: onlyMatched, toggle: () => setOnlyMatched((v) => !v) },
+                    { label: 'Gesund & Proteinreich', active: onlyHealthy, toggle: () => setOnlyHealthy((v) => !v) },
+                    { label: 'Ohne App-Zwang', active: hideAppOnly, toggle: () => setHideAppOnly((v) => !v) },
+                  ] as const
+                ).map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={chip.toggle}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer ${
+                      chip.active
+                        ? 'bg-[#2E7D5B] text-white border-[#2E7D5B]'
+                        : 'bg-[#FAF9F6] text-zinc-600 border-[#E5E4DF] hover:bg-zinc-100'
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+              {!offersLoading && (
+                <span className="text-[11px] text-zinc-400 tabular-nums">
+                  {offersList.length} Ergebnisse
+                </span>
+              )}
             </div>
           </div>
 
           {offersLoading ? (
             <div className="h-32 rounded-2xl bg-white border border-[#E5E4DF] animate-pulse" />
           ) : offersList.length === 0 ? (
-            <div className="bg-white border border-[#E5E4DF] rounded-2xl p-6 text-center text-xs text-zinc-500">
-              Keine Angebote für diese Filterkombination gefunden.
+            <div className="bg-white border border-[#E5E4DF] rounded-2xl p-6 text-center space-y-2">
+              <p className="text-xs text-zinc-500">
+                Keine Angebote für diese Filterkombination gefunden.
+              </p>
+              {data.total_offers > 0 && (onlyMatched || onlyHealthy || hideAppOnly || offerChain !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlyMatched(false)
+                    setOnlyHealthy(false)
+                    setHideAppOnly(false)
+                    setOfferChain('all')
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#FAF9F6] border border-[#E5E4DF] text-xs font-medium text-[#2E7D5B] hover:bg-zinc-100 cursor-pointer"
+                >
+                  Filter zurücksetzen (alle {data.total_offers} Angebote durchsuchen)
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -1173,9 +1231,25 @@ export function DealsView() {
                         ↔ Picnic: <span className="text-zinc-700">{o.matched_picnic_name}</span>
                       </div>
                     )}
-                    {o.unit_price_text && (
-                      <div className="text-[10px] text-zinc-400">{o.unit_price_text}</div>
+                    {o.description && (
+                      <div className="text-[11px] text-zinc-500 line-clamp-2">{o.description}</div>
                     )}
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {o.unit_price_text && (
+                        <span className="text-[10px] text-zinc-400">{o.unit_price_text}</span>
+                      )}
+                      {o.brochure_url && (
+                        <a
+                          href={o.brochure_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-0.5 text-[10px] font-medium text-[#2E7D5B] hover:underline"
+                        >
+                          Prospekt
+                          <ExternalLink className="w-2.5 h-2.5" />
+                        </a>
+                      )}
+                    </div>
                   </div>
                   <div className="text-right shrink-0">
                     <div className="text-sm font-bold text-[#18181B] tabular-nums">

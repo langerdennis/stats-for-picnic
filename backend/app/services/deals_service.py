@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -114,23 +115,31 @@ def _persist_brochures(
     inserted_brochures = 0
     inserted_offers = 0
     seen_ext_brochures: set[str] = set()
+    seen_offer_keys_global: set[tuple[str, str, int]] = set()
+    chains_with_brochure: set[str] = set()
 
     for fb in brochures:
         if fb.external_id in seen_ext_brochures:
             continue
         seen_ext_brochures.add(fb.external_id)
 
-        # Deduplicate offers inside brochure by normalized (title, price_cents)
+        # Deduplicate offers across providers for the same chain by normalized (chain, title, price_cents)
         dedup_offers = []
-        seen_offer_keys: set[tuple[str, int]] = set()
         for fo in fb.offers:
-            key = (fo.title.lower().strip(), fo.price_cents)
-            if key in seen_offer_keys:
+            key = (fo.chain, fo.title.lower().strip(), fo.price_cents)
+            if key in seen_offer_keys_global:
                 continue
-            seen_offer_keys.add(key)
+            seen_offer_keys_global.add(key)
             dedup_offers.append(fo)
 
+        # Skip redundant empty secondary brochure if this chain already has a brochure stored
+        if not dedup_offers and fb.chain in chains_with_brochure:
+            continue
+
         store = store_by_chain.get(fb.chain)
+        if store is None and fb.chain == "aldi":
+            store = store_by_chain.get("aldi_sued") or store_by_chain.get("aldi_nord")
+
         b_row = Brochure(
             external_id=fb.external_id[:128],
             chain=fb.chain,
@@ -148,6 +157,7 @@ def _persist_brochures(
         db.add(b_row)
         db.flush()
         inserted_brochures += 1
+        chains_with_brochure.add(fb.chain)
 
         for fo in dedup_offers:
             db.add(
@@ -324,6 +334,7 @@ async def configure_deals_location(
             "supermarkets_found": len(demo_stores),
         }
 
+    prev_plz = str(get_effective_deals_config(db).get("postal_code") or "").strip()
     loc = await geocode_address(postal_code, street=street, city=city, client=client)
     set_setting(db, KEY_DEALS_POSTAL_CODE, loc.postal_code)
     set_setting(db, KEY_DEALS_STREET, loc.street)
@@ -332,10 +343,21 @@ async def configure_deals_location(
     set_setting(db, KEY_DEALS_LON, f"{loc.lon:.6f}")
     set_setting(db, KEY_DEALS_RADIUS_KM, f"{radius_km:.1f}")
 
-    stores = await find_nearby_supermarkets(loc.lat, loc.lon, radius_km=radius_km, client=client)
+    stores = await find_nearby_supermarkets(
+        loc.lat,
+        loc.lon,
+        radius_km=radius_km,
+        postal_code=loc.postal_code,
+        client=client,
+    )
     if stores:
         stores = await enrich_with_osrm_routes(loc.lat, loc.lon, stores, client=client)
     _upsert_supermarkets(db, stores, replace_existing=True)
+
+    # Clear cached online brochures from previous city when postal code changes
+    if prev_plz and prev_plz != loc.postal_code:
+        db.execute(delete(Brochure).where(Brochure.source_provider.in_({"kaufda", "marktguru"})))
+        db.commit()
 
     sync_info: dict[str, object] = {}
     if sync_brochures:
@@ -383,26 +405,37 @@ async def sync_brochures_and_match(
         if not cfg["configured"]:
             raise DealsServiceError("Bitte zuerst Postleitzahl/Standort speichern.")
 
-        stores = list(db.scalars(select(LocalSupermarket).where(LocalSupermarket.enabled.is_(True))))
-        chains = sorted({s.chain for s in stores})
+        stores = list(
+            db.scalars(
+                select(LocalSupermarket)
+                .where(LocalSupermarket.enabled.is_(True))
+                .order_by(LocalSupermarket.distance_km.asc())
+            )
+        )
+        chains = list(dict.fromkeys(s.chain for s in stores))
         postal_code = str(cfg["postal_code"])
         lat = float(cfg["lat"])  # type: ignore[arg-type]
         lon = float(cfg["lon"])  # type: ignore[arg-type]
 
         providers = [KaufdaProvider(), MarktguruProvider()]
-        results: list[ProviderFetchResult] = []
+        results: list[ProviderFetchResult] = list(
+            await asyncio.gather(
+                *(
+                    provider.fetch(
+                        postal_code=postal_code,
+                        lat=lat,
+                        lon=lon,
+                        chains=chains,
+                        client=client,
+                    )
+                    for provider in providers
+                )
+            )
+        )
         fetched_brochures: list[FetchedBrochure] = []
         replace_set: set[str] = set()
 
-        for provider in providers:
-            res = await provider.fetch(
-                postal_code=postal_code,
-                lat=lat,
-                lon=lon,
-                chains=chains,
-                client=client,
-            )
-            results.append(res)
+        for provider, res in zip(providers, results, strict=True):
             if res.brochures:
                 fetched_brochures.extend(res.brochures)
                 replace_set.add(provider.name)

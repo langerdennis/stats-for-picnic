@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
-import re
 from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -16,126 +16,362 @@ from app.services.brochure_providers.base import (
     normalize_offer_pricing,
     parse_euro_to_cents,
 )
-from app.services.geo_service import normalize_chain
+from app.services.geo_service import (
+    MAJOR_GROCERY_CHAINS,
+    PRIORITY_GROCERY_ORDER,
+    chain_in_allowed,
+    get_chain_label,
+    normalize_chain,
+    resolve_chain_alias,
+)
 
 logger = logging.getLogger("stats_for_picnic.deals.kaufda")
 
-# Public Bonial/kaufDA content API endpoint used by kaufDA web frontend for brochures near coordinates
-BONIAL_BROCHURES_URL = "https://www.kaufda.de/webapp/api/slots/brochureSearch"
-KAUFDA_OFFERS_URL = "https://www.kaufda.de/webapp/api/slots/offerSearch"
+# Verified public kaufDA JSON API endpoints used by the kaufDA web application
+KAUFDA_SHELF_URL = "https://www.kaufda.de/api/shelf"
+KAUFDA_SEARCH_URL = "https://www.kaufda.de/api/search"
 KAUFDA_HEADERS = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
+    "Accept": "application/json",
     "Accept-Language": "de-DE,de;q=0.9",
 }
+
+_BERLIN_TZ = ZoneInfo("Europe/Berlin")
+
+# Chain key -> kaufDA /api/search query string
+_CHAIN_SEARCH_QUERIES: dict[str, str] = {
+    "edeka": "EDEKA",
+    "rewe": "REWE",
+    "lidl": "Lidl",
+    "kaufland": "Kaufland",
+    "penny": "PENNY",
+    "netto": "Netto Marken-Discount",
+    "aldi_nord": "ALDI Nord",
+    "aldi_sued": "ALDI Süd",
+    "aldi": "ALDI",
+    "norma": "NORMA",
+    "globus": "Globus",
+    "hit": "HIT",
+    "tegut": "tegut",
+    "famila": "famila",
+    "combi": "Combi",
+    "alnatura": "Alnatura",
+    "denns": "Denns BioMarkt",
+    "dm": "dm",
+    "rossmann": "ROSSMANN",
+    "mueller": "Müller",
+}
+
+_DEFAULT_SEARCH_CHAINS: tuple[str, ...] = (
+    "rewe",
+    "lidl",
+    "edeka",
+    "kaufland",
+    "penny",
+    "netto",
+    "aldi_nord",
+    "denns",
+)
+
+_MAX_SEARCH_CHAINS = 14
 
 
 def _parse_iso_date(raw: Any) -> date | None:
     if not raw or not isinstance(raw, str):
         return None
     text = raw.strip()
+    if not text:
+        return None
     try:
         if "T" in text:
-            return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is not None:
+                return dt.astimezone(_BERLIN_TZ).date()
+            return dt.date()
         return date.fromisoformat(text[:10])
     except ValueError:
-        return None
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
 
 
-def _extract_kaufda_offers(
-    payload: dict[str, Any], allowed_chains: set[str]
-) -> dict[str, list[FetchedOffer]]:
-    """Extract offers grouped by canonical chain from kaufDA/Bonial JSON responses."""
-    offers_by_chain: dict[str, list[FetchedOffer]] = {}
-
+def _extract_brochure_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract raw brochure content dicts from /api/shelf or /api/search payloads."""
     raw_items: list[dict[str, Any]] = []
+
+    # 1) /api/shelf -> contents[]
+    if isinstance(payload.get("contents"), list):
+        for entry in payload["contents"]:
+            if not isinstance(entry, dict):
+                continue
+            ctype = str(entry.get("contentType") or "")
+            if ctype and ctype not in ("brochure", "brochurePremium", "brochure_premium"):
+                continue
+            content = entry.get("content")
+            raw_items.append(content if isinstance(content, dict) else entry)
+
+    # 2) /api/search -> searchResults.contents.brochures[]
+    search_results = payload.get("searchResults")
+    if isinstance(search_results, dict):
+        sr_contents = search_results.get("contents")
+        if isinstance(sr_contents, dict) and isinstance(sr_contents.get("brochures"), list):
+            for entry in sr_contents["brochures"]:
+                if not isinstance(entry, dict):
+                    continue
+                content = entry.get("content")
+                raw_items.append(content if isinstance(content, dict) else entry)
+
+    # 3) Legacy / flat mock fallback -> brochures[]
+    if isinstance(payload.get("brochures"), list):
+        for entry in payload["brochures"]:
+            if isinstance(entry, dict):
+                raw_items.append(entry)
+
+    return raw_items
+
+
+def _extract_offer_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract raw offer dicts from /api/search payloads (plus legacy flat shapes)."""
+    search_results = payload.get("searchResults")
+    if isinstance(search_results, dict):
+        sr_contents = search_results.get("contents")
+        if isinstance(sr_contents, dict) and isinstance(sr_contents.get("offers"), list):
+            return [x for x in sr_contents["offers"] if isinstance(x, dict)]
     if isinstance(payload.get("offers"), list):
-        raw_items = payload["offers"]
-    elif isinstance(payload.get("_embedded"), dict):
-        embedded = payload["_embedded"]
-        if isinstance(embedded.get("offers"), list):
-            raw_items = embedded["offers"]
-        elif isinstance(embedded.get("contents"), list):
-            for c in embedded["contents"]:
-                if isinstance(c, dict) and isinstance(c.get("content"), dict):
-                    raw_items.append(c["content"])
-                elif isinstance(c, dict):
-                    raw_items.append(c)
+        return [x for x in payload["offers"] if isinstance(x, dict)]
+    return []
+
+
+def _parse_brochure_metadata(
+    raw_items: list[dict[str, Any]],
+    *,
+    allowed_chains: set[str],
+    lat: float | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return (meta_by_content_id, primary_brochure_by_chain)."""
+    meta_by_id: dict[str, dict[str, Any]] = {}
+    by_chain: dict[str, dict[str, Any]] = {}
 
     for idx, item in enumerate(raw_items):
-        if not isinstance(item, dict):
-            continue
         publisher = item.get("publisher") or item.get("retailer") or {}
         pub_name = (
-            publisher.get("name")
+            str(publisher.get("name") or "")
             if isinstance(publisher, dict)
-            else str(item.get("publisherName") or item.get("retailerName") or "")
-        )
-        chain, _label, _shop_min = normalize_chain(pub_name, pub_name)
-        if allowed_chains and chain not in allowed_chains:
-            continue
-
-        title = str(
-            item.get("title")
-            or item.get("name")
-            or ((item.get("products") or [{}])[0].get("name") if item.get("products") else "")
-            or ""
+            else str(item.get("publisherName") or item.get("title") or "")
         ).strip()
-        if not title:
+        if not pub_name:
             continue
 
+        raw_chain, raw_label, _ = normalize_chain(pub_name, pub_name)
+        chain, chain_label = resolve_chain_alias(
+            raw_chain, raw_label, allowed_chains=allowed_chains, lat=lat
+        )
+        if not chain_in_allowed(chain, allowed_chains):
+            continue
+        if not allowed_chains and chain not in MAJOR_GROCERY_CHAINS and chain not in ("dm", "rossmann", "mueller"):
+            continue
+
+        content_id = str(item.get("contentId") or item.get("id") or f"{chain}_{idx}").strip()
+        title = str(item.get("title") or f"{chain_label} Wochenprospekt").strip()[:250]
+        valid_from = _parse_iso_date(item.get("validFrom"))
+        valid_until = _parse_iso_date(item.get("validUntil"))
+
+        viewer_url = item.get("viewerUrl") or item.get("url")
+        if not viewer_url and content_id and not content_id.startswith(f"{chain}_"):
+            viewer_url = f"https://www.kaufda.de/webapp/viewer/{content_id}"
+
+        cover = None
+        header = item.get("header")
+        if isinstance(header, dict) and isinstance(header.get("image"), dict):
+            cover = header["image"].get("url")
+        if not cover and isinstance(item.get("brochureImage"), dict):
+            cover = item["brochureImage"].get("url")
+        if not cover:
+            raw_cover = item.get("coverUrl") or item.get("previewImage")
+            cover = raw_cover.get("url") if isinstance(raw_cover, dict) else raw_cover
+
+        meta = {
+            "content_id": content_id,
+            "chain": chain,
+            "chain_label": chain_label,
+            "title": title,
+            "valid_from": valid_from,
+            "valid_until": valid_until,
+            "viewer_url": str(viewer_url)[:500] if viewer_url else None,
+            "cover_image_url": str(cover)[:500] if cover else None,
+        }
+        meta_by_id[content_id] = meta
+        if item.get("id") is not None:
+            meta_by_id[str(item["id"])] = meta
+        if chain not in by_chain:
+            by_chain[chain] = meta
+
+    return meta_by_id, by_chain
+
+
+def _extract_category_name(item: dict[str, Any]) -> str | None:
+    cat_paths = item.get("categoryPaths")
+    if isinstance(cat_paths, list) and cat_paths:
+        first_path = cat_paths[0]
+        if isinstance(first_path, list) and first_path:
+            # Prefer leaf category name, fallback to parent
+            for node in reversed(first_path):
+                if isinstance(node, dict) and node.get("name"):
+                    return str(node["name"]).strip()[:120]
+    raw = item.get("categoryName") or item.get("category")
+    return str(raw).strip()[:120] if raw else None
+
+
+def _extract_offer_image(item: dict[str, Any]) -> str | None:
+    offer_images = item.get("offerImages")
+    if isinstance(offer_images, dict):
+        url_map = offer_images.get("url")
+        if isinstance(url_map, dict):
+            for key in ("normal", "large", "thumbnail"):
+                val = url_map.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()[:500]
+        elif isinstance(url_map, str) and url_map.strip():
+            return url_map.strip()[:500]
+
+    images = item.get("images") or item.get("imageUrl")
+    if isinstance(images, str) and images.strip():
+        return images.strip()[:500]
+    if isinstance(images, list) and images:
+        first = images[0]
+        val = first.get("url") if isinstance(first, dict) else str(first)
+        if val:
+            return str(val).strip()[:500]
+    return None
+
+
+def parse_kaufda_offers(
+    raw_offers: list[dict[str, Any]],
+    *,
+    allowed_chains: set[str],
+    brochure_meta_by_id: dict[str, dict[str, Any]],
+    lat: float | None = None,
+) -> dict[str, list[FetchedOffer]]:
+    """Parse kaufDA /api/search offers grouped by canonical chain."""
+    offers_by_chain: dict[str, list[FetchedOffer]] = {}
+    seen_ids: set[str] = set()
+
+    for idx, item in enumerate(raw_offers):
+        publisher = item.get("publisher") or item.get("retailer") or {}
+        pub_name = (
+            str(publisher.get("name") or "")
+            if isinstance(publisher, dict)
+            else ""
+        ).strip() or str(item.get("publisherName") or item.get("retailerName") or "").strip()
+        if not pub_name:
+            continue
+
+        raw_chain, raw_label, _ = normalize_chain(pub_name, pub_name)
+        chain, chain_label = resolve_chain_alias(
+            raw_chain, raw_label, allowed_chains=allowed_chains, lat=lat
+        )
+        if not chain_in_allowed(chain, allowed_chains):
+            continue
+        if not allowed_chains and chain not in MAJOR_GROCERY_CHAINS and chain not in ("dm", "rossmann", "mueller"):
+            continue
+
+        raw_title = str(item.get("title") or item.get("name") or "").strip()
+        if not raw_title:
+            continue
+
+        brand: str | None = None
+        if isinstance(item.get("brand"), dict):
+            brand = str(item["brand"].get("name") or "").strip() or None
+        elif isinstance(item.get("brand"), str):
+            brand = item["brand"].strip() or None
+
+        # Prepend product brand if it adds real context (not already in title and not the store chain itself)
+        title = raw_title
+        if (
+            brand
+            and brand.lower() not in raw_title.lower()
+            and brand.lower() not in (pub_name.lower(), chain_label.lower())
+        ):
+            title = f"{brand} {raw_title}".strip()
+
+        prices = item.get("prices") if isinstance(item.get("prices"), dict) else {}
         price_cents = (
-            parse_euro_to_cents(item.get("price"))
+            parse_euro_to_cents(prices.get("mainPrice"))
+            or parse_euro_to_cents(prices.get("mainPriceFormatted"))
+            or parse_euro_to_cents(item.get("price"))
             or parse_euro_to_cents(item.get("dealPrice"))
-            or parse_euro_to_cents((item.get("deals") or [{}])[0].get("min") if item.get("deals") else None)
         )
         if not price_cents:
             continue
 
         reg_cents = (
-            parse_euro_to_cents(item.get("regularPrice"))
+            parse_euro_to_cents(prices.get("secondaryPrice"))
+            or parse_euro_to_cents(prices.get("secondaryPriceFormatted"))
+            or parse_euro_to_cents(item.get("regularPrice"))
             or parse_euro_to_cents(item.get("oldPrice"))
-            or parse_euro_to_cents(item.get("referencePrice"))
         )
-        brand = None
-        if isinstance(item.get("brand"), dict):
-            brand = item["brand"].get("name")
-        elif isinstance(item.get("brand"), str):
-            brand = item.get("brand")
 
-        desc_parts = [
-            str(item.get("description") or "").strip(),
-            str(item.get("priceByBaseUnit") or item.get("unitPrice") or "").strip(),
-        ]
-        conds = item.get("priceConditions") or []
+        unit_price_text = str(
+            prices.get("priceByBaseUnit")
+            or item.get("priceByBaseUnit")
+            or item.get("unitPrice")
+            or ""
+        ).strip()
+
+        desc_parts: list[str] = []
+        for candidate in (item.get("description"), prices.get("description"), unit_price_text):
+            if candidate and str(candidate).strip():
+                text = str(candidate).strip()
+                if text not in desc_parts:
+                    desc_parts.append(text)
+        conds = prices.get("conditions") or item.get("priceConditions") or []
         if isinstance(conds, list):
-            desc_parts.extend(str(c) for c in conds if c)
-        description = " · ".join(p for p in desc_parts if p) or None
+            for c in conds:
+                c_str = str(c).strip()
+                if c_str and c_str not in desc_parts:
+                    desc_parts.append(c_str)
+        description = " · ".join(desc_parts) or None
 
-        image_url = None
-        images = item.get("images") or item.get("imageUrl")
-        if isinstance(images, str):
-            image_url = images
-        elif isinstance(images, list) and images:
-            first = images[0]
-            image_url = first.get("url") if isinstance(first, dict) else str(first)
+        parent = item.get("parentContent") if isinstance(item.get("parentContent"), dict) else {}
+        parent_id = str(parent.get("id") or "")
+        parent_legacy_id = str(parent.get("legacyId") or "")
+        parent_meta = brochure_meta_by_id.get(parent_id) or brochure_meta_by_id.get(parent_legacy_id)
+
+        page_num: int | None = None
+        page_obj = parent.get("page")
+        if isinstance(page_obj, dict) and str(page_obj.get("number", "")).isdigit():
+            page_num = int(page_obj["number"])
+        elif str(item.get("pageNumber", "")).isdigit():
+            page_num = int(item["pageNumber"])
+
+        valid_from = _parse_iso_date(item.get("validFrom")) or (
+            parent_meta["valid_from"] if parent_meta else None
+        )
+        valid_until = _parse_iso_date(item.get("validUntil")) or (
+            parent_meta["valid_until"] if parent_meta else None
+        )
+
+        ext_id = f"kaufda:{item.get('id') or item.get('offerId') or f'{chain}_{idx}'}"
+        if ext_id in seen_ids:
+            continue
+        seen_ids.add(ext_id)
 
         offer = normalize_offer_pricing(
             FetchedOffer(
-                external_id=f"kaufda:{item.get('id') or item.get('offerId') or f'{chain}_{idx}'}",
+                external_id=ext_id[:128],
                 chain=chain,
                 title=title[:250],
-                brand=str(brand)[:120] if brand else None,
+                brand=brand[:120] if brand else None,
                 description=description,
-                category=str(item.get("categoryName") or item.get("category") or "")[:120] or None,
+                category=_extract_category_name(item),
                 price_cents=price_cents,
                 regular_price_cents=reg_cents if reg_cents and reg_cents > price_cents else None,
-                unit_price_text=str(item.get("priceByBaseUnit") or item.get("unitPrice") or "")[:120]
-                or None,
-                valid_from=_parse_iso_date(item.get("validFrom")),
-                valid_until=_parse_iso_date(item.get("validUntil")),
-                image_url=image_url[:500] if image_url else None,
-                page_number=int(item["pageNumber"]) if str(item.get("pageNumber", "")).isdigit() else None,
+                unit_price_text=unit_price_text[:120] or None,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                image_url=_extract_offer_image(item),
+                page_number=page_num,
             )
         )
         offers_by_chain.setdefault(chain, []).append(offer)
@@ -143,84 +379,46 @@ def _extract_kaufda_offers(
     return offers_by_chain
 
 
-def _extract_kaufda_brochures(
-    payload: dict[str, Any],
-    allowed_chains: set[str],
+def build_kaufda_brochures(
+    primary_brochure_by_chain: dict[str, dict[str, Any]],
     offers_by_chain: dict[str, list[FetchedOffer]],
 ) -> list[FetchedBrochure]:
-    raw_items: list[dict[str, Any]] = []
-    if isinstance(payload.get("brochures"), list):
-        raw_items = payload["brochures"]
-    elif isinstance(payload.get("_embedded"), dict):
-        embedded = payload["_embedded"]
-        if isinstance(embedded.get("brochures"), list):
-            raw_items = embedded["brochures"]
-        elif isinstance(embedded.get("contents"), list):
-            for c in embedded["contents"]:
-                if isinstance(c, dict) and isinstance(c.get("content"), dict):
-                    raw_items.append(c["content"])
-                elif isinstance(c, dict):
-                    raw_items.append(c)
-
+    """Combine brochure metadata with fetched offers per chain."""
     brochures: list[FetchedBrochure] = []
     seen_chains: set[str] = set()
-    for idx, item in enumerate(raw_items):
-        if not isinstance(item, dict):
-            continue
-        publisher = item.get("publisher") or item.get("retailer") or {}
-        pub_name = (
-            publisher.get("name")
-            if isinstance(publisher, dict)
-            else str(item.get("publisherName") or item.get("title") or "")
-        )
-        chain, chain_label, _ = normalize_chain(pub_name, pub_name)
-        if allowed_chains and chain not in allowed_chains:
-            continue
-        if chain in seen_chains:
-            continue
-        seen_chains.add(chain)
 
-        ext_id = str(item.get("id") or item.get("contentId") or f"{chain}_{idx}")
-        title = str(item.get("title") or f"{chain_label} Wochenprospekt").strip()[:250]
-        viewer_url = item.get("viewerUrl") or item.get("url")
-        if not viewer_url and item.get("id"):
-            viewer_url = f"https://www.kaufda.de/webapp/viewer/{item['id']}"
-
-        cover = item.get("coverUrl") or item.get("previewImage")
-        if isinstance(cover, dict):
-            cover = cover.get("url")
-
+    for chain, meta in primary_brochure_by_chain.items():
         chain_offers = offers_by_chain.get(chain, [])
+        seen_chains.add(chain)
         brochures.append(
             FetchedBrochure(
-                external_id=f"kaufda:{ext_id}",
+                external_id=f"kaufda:{meta['content_id']}",
                 chain=chain,
-                chain_label=chain_label,
-                title=title,
+                chain_label=meta["chain_label"],
+                title=meta["title"],
                 source_provider="kaufda",
-                valid_from=_parse_iso_date(item.get("validFrom")),
-                valid_until=_parse_iso_date(item.get("validUntil")),
-                viewer_url=str(viewer_url)[:500] if viewer_url else None,
-                cover_image_url=str(cover)[:500] if cover else None,
+                valid_from=meta["valid_from"],
+                valid_until=meta["valid_until"],
+                viewer_url=meta["viewer_url"],
+                cover_image_url=meta["cover_image_url"],
                 offers=chain_offers,
             )
         )
 
-    # Also synthesize brochure containers for chains that returned offers without brochure metadata
     for chain, offers in offers_by_chain.items():
         if chain in seen_chains or not offers:
             continue
-        _, chain_label, _ = normalize_chain(chain, chain)
+        label = get_chain_label(chain)
         brochures.append(
             FetchedBrochure(
                 external_id=f"kaufda:offers:{chain}",
                 chain=chain,
-                chain_label=chain_label,
-                title=f"{chain_label} Aktuelle Angebote (kaufDA)",
+                chain_label=label,
+                title=f"{label} Aktuelle Angebote (kaufDA)",
                 source_provider="kaufda",
                 valid_from=offers[0].valid_from,
                 valid_until=offers[0].valid_until,
-                viewer_url=f"https://www.kaufda.de/Geschaefte/{chain_label.replace(' ', '-')}",
+                viewer_url=f"https://www.kaufda.de/Geschaefte/{label.replace(' ', '-')}",
                 offers=offers,
             )
         )
@@ -228,24 +426,40 @@ def _extract_kaufda_brochures(
     return brochures
 
 
-def parse_next_data_from_html(html: str) -> dict[str, Any] | None:
-    """Extract __NEXT_DATA__ JSON blob if an HTML page embeds Next.js props."""
-    m = re.search(
-        r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
-        html,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(1))
-        return data if isinstance(data, dict) else None
-    except json.JSONDecodeError:
-        return None
+def _select_search_queries(chains: list[str], shelf_chains: set[str]) -> list[str]:
+    """Select up to _MAX_SEARCH_CHAINS supermarket query names to fetch via /api/search."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    chain_set = set(chains)
+
+    def _add(chain_key: str) -> None:
+        if chain_key in seen or len(ordered) >= _MAX_SEARCH_CHAINS:
+            return
+        q = _CHAIN_SEARCH_QUERIES.get(chain_key)
+        if q:
+            seen.add(chain_key)
+            ordered.append(q)
+
+    # 1) Core German supermarket chains present in discovered local stores (in household priority order)
+    for c in PRIORITY_GROCERY_ORDER:
+        if c in chain_set:
+            _add(c)
+    # 2) Any remaining discovered local chains in distance order (e.g. dm, rossmann)
+    for c in chains:
+        _add(c)
+    # 3) If no local stores were provided, use major grocery chains present on local shelf + defaults
+    if not ordered:
+        for c in _DEFAULT_SEARCH_CHAINS:
+            if not shelf_chains or c in shelf_chains:
+                _add(c)
+        for c in _DEFAULT_SEARCH_CHAINS:
+            _add(c)
+
+    return ordered
 
 
 class KaufdaProvider(BrochureProvider):
-    """Fetches local German supermarket brochures & offers via kaufDA public web endpoints."""
+    """Fetches local German supermarket brochures & offers via kaufDA public JSON APIs."""
 
     name = "kaufda"
 
@@ -265,40 +479,31 @@ class KaufdaProvider(BrochureProvider):
 
         close_client = client is None
         http = client or httpx.AsyncClient(
-            timeout=12.0,
+            timeout=14.0,
             headers=KAUFDA_HEADERS,
             follow_redirects=True,
         )
         try:
-            brochure_payload: dict[str, Any] = {}
-            offer_payload: dict[str, Any] = {}
             blocked = False
+            raw_brochures: list[dict[str, Any]] = []
+            raw_offers: list[dict[str, Any]] = []
 
-            params = {
+            # 1) Fetch local brochure shelf
+            shelf_params = {
                 "lat": f"{r_lat:.2f}",
                 "lng": f"{r_lon:.2f}",
                 "zip": postal_code,
-                "size": "80",
+                "page": "0",
+                "size": "100",
             }
-
             try:
-                b_resp = await http.get(BONIAL_BROCHURES_URL, params=params)
-                if b_resp.status_code in (401, 403, 429):
+                s_resp = await http.get(KAUFDA_SHELF_URL, params=shelf_params)
+                if s_resp.status_code in (401, 403, 429):
                     blocked = True
-                elif b_resp.status_code == 200 and "json" in b_resp.headers.get("content-type", ""):
-                    brochure_payload = b_resp.json()
+                elif s_resp.status_code == 200 and s_resp.text.lstrip().startswith("{"):
+                    raw_brochures.extend(_extract_brochure_items(s_resp.json()))
             except (httpx.HTTPError, ValueError) as exc:
-                logger.info("kaufDA brochure endpoint unavailable: %s", exc)
-
-            if not blocked:
-                try:
-                    o_resp = await http.get(KAUFDA_OFFERS_URL, params=params)
-                    if o_resp.status_code in (401, 403, 429):
-                        blocked = True
-                    elif o_resp.status_code == 200 and "json" in o_resp.headers.get("content-type", ""):
-                        offer_payload = o_resp.json()
-                except (httpx.HTTPError, ValueError) as exc:
-                    logger.info("kaufDA offer endpoint unavailable: %s", exc)
+                logger.info("kaufDA shelf endpoint unavailable: %s", exc)
 
             if blocked:
                 return ProviderFetchResult(
@@ -307,8 +512,62 @@ class KaufdaProvider(BrochureProvider):
                     message="kaufDA blockiert automatisierte Abrufe (HTTP 403/429). Bitte später erneut versuchen oder Angebote manuell importieren.",
                 )
 
-            offers_by_chain = _extract_kaufda_offers(offer_payload, allowed)
-            brochures = _extract_kaufda_brochures(brochure_payload, allowed, offers_by_chain)
+            brochure_meta_by_id, primary_by_chain = _parse_brochure_metadata(
+                raw_brochures, allowed_chains=allowed, lat=lat
+            )
+
+            # 2) Fetch current offers per local supermarket chain via /api/search (concurrent, bounded)
+            queries = _select_search_queries(chains, set(primary_by_chain.keys()))
+            sem = asyncio.Semaphore(5)
+
+            async def _fetch_query(query: str) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]]]:
+                async with sem:
+                    try:
+                        resp = await http.get(
+                            KAUFDA_SEARCH_URL,
+                            params={
+                                "lat": f"{r_lat:.2f}",
+                                "lng": f"{r_lon:.2f}",
+                                "query": query,
+                                "offset": "0",
+                                "limit": "100",
+                            },
+                        )
+                        if resp.status_code in (401, 403, 429):
+                            return True, [], []
+                        if resp.status_code == 200 and resp.text.lstrip().startswith("{"):
+                            data = resp.json()
+                            return False, _extract_brochure_items(data), _extract_offer_items(data)
+                    except (httpx.HTTPError, ValueError) as exc:
+                        logger.info("kaufDA search query '%s' failed: %s", query, exc)
+                    return False, [], []
+
+            search_results = await asyncio.gather(*(_fetch_query(q) for q in queries))
+            any_search_blocked = False
+            for q_blocked, q_brochures, q_offers in search_results:
+                if q_blocked:
+                    any_search_blocked = True
+                raw_brochures.extend(q_brochures)
+                raw_offers.extend(q_offers)
+
+            if any_search_blocked and not raw_brochures and not raw_offers:
+                return ProviderFetchResult(
+                    provider_name=self.name,
+                    status="blocked",
+                    message="kaufDA blockiert automatisierte Abrufe (HTTP 403/429). Bitte später erneut versuchen oder Angebote manuell importieren.",
+                )
+
+            # Re-parse combined brochure metadata so search-returned brochures fill in dates/URLs
+            brochure_meta_by_id, primary_by_chain = _parse_brochure_metadata(
+                raw_brochures, allowed_chains=allowed, lat=lat
+            )
+            offers_by_chain = parse_kaufda_offers(
+                raw_offers,
+                allowed_chains=allowed,
+                brochure_meta_by_id=brochure_meta_by_id,
+                lat=lat,
+            )
+            brochures = build_kaufda_brochures(primary_by_chain, offers_by_chain)
 
             total_offers = sum(len(b.offers) for b in brochures)
             if not brochures:

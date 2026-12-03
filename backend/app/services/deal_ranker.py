@@ -253,7 +253,10 @@ def compute_deals_overview(db: Session) -> DealsOverviewResponse:
             rec_score = int(round(max(0.0, min(100.0, net_component + coverage_bonus))))
 
         if matched_count == 0:
-            verdict = "Keine passenden Prospekt-Angebote gefunden"
+            if chain_offers:
+                verdict = f"{len(chain_offers)} Prospekt-Angebote verfügbar (kein Picnic-Treffer)"
+            else:
+                verdict = "Keine passenden Prospekt-Angebote gefunden"
         elif net_benefit_cents >= 300:
             verdict = f"Lohnt sich deutlich (+{_format_eur(net_benefit_cents)} netto)"
         elif net_benefit_cents > 0:
@@ -298,11 +301,12 @@ def compute_deals_overview(db: Session) -> DealsOverviewResponse:
             )
         )
 
-    # Sort enabled stores first by net benefit & score, disabled stores at bottom
+    # Sort enabled stores first by net benefit & score, stores with offers ahead of empty ones
     ranked_stores.sort(
         key=lambda s: (
             s.enabled,
             s.matched_product_count > 0,
+            s.total_offer_count > 0,
             s.net_benefit_cents,
             s.recommendation_score,
             -s.distance_km,
@@ -338,6 +342,14 @@ def compute_deals_overview(db: Session) -> DealsOverviewResponse:
             f"Brutto-Ersparnis), aber nach {_format_eur(best_store.fuel_cost_cents)} Fahrtkosten und "
             f"{int(round(best_store.total_duration_minutes))} Min. Einkaufsdauer bleiben "
             f"{_format_eur(best_store.net_benefit_cents)} netto."
+        )
+    elif offers:
+        recommended_choice = "picnic"
+        headline = f"{len(offers)} lokale Angebote geladen – noch keine Picnic-Treffer"
+        detail = (
+            f"Aus {len(brochures)} Prospekten in deiner Umgebung wurden {len(offers)} aktuelle Angebote "
+            f"geladen. Durchsuche sie direkt unter „Alle Angebote“ oder synchronisiere deine "
+            f"Picnic-Bestellungen für den automatischen Preisvergleich."
         )
     else:
         recommended_choice = "picnic"
@@ -391,6 +403,16 @@ def compute_deals_overview(db: Session) -> DealsOverviewResponse:
     )
 
 
+def _normalize_search_text(text: str) -> str:
+    lowered = text.lower()
+    return (
+        lowered.replace("ä", "ae")
+        .replace("ö", "oe")
+        .replace("ü", "ue")
+        .replace("ß", "ss")
+    )
+
+
 def list_brochure_offers(
     db: Session,
     *,
@@ -413,10 +435,14 @@ def list_brochure_offers(
 
     stmt = select(BrochureOffer).order_by(BrochureOffer.chain.asc(), BrochureOffer.price_cents.asc())
     if chain and chain != "all":
-        stmt = stmt.where(BrochureOffer.chain == chain)
+        if chain == "aldi":
+            stmt = stmt.where(BrochureOffer.chain.in_({"aldi", "aldi_sued", "aldi_nord"}))
+        else:
+            stmt = stmt.where(BrochureOffer.chain == chain)
 
     raw_offers = list(db.scalars(stmt))
-    query_lower = q.strip().lower()
+    query_tokens = [tok for tok in q.strip().lower().split() if tok]
+    query_tokens_norm = [_normalize_search_text(tok) for tok in query_tokens]
     results: list[BrochureOfferOut] = []
 
     for o in raw_offers:
@@ -428,27 +454,36 @@ def list_brochure_offers(
             continue
         if only_healthy and (product is None or product.bucket not in _HEALTHY_BUCKETS):
             continue
-        if query_lower:
-            haystack = " ".join(
+
+        brochure = brochures_map.get(o.brochure_id)
+        chain_label = brochure.chain_label if brochure else o.chain.title()
+
+        if query_tokens:
+            haystack_raw = " ".join(
                 t
                 for t in (
                     o.title,
                     o.brand or "",
                     o.description or "",
                     o.category or "",
+                    chain_label,
+                    o.chain,
                     product.name if product else "",
                 )
             ).lower()
-            if query_lower not in haystack:
+            haystack_norm = _normalize_search_text(haystack_raw)
+            if not all(
+                (tok in haystack_raw or norm_tok in haystack_norm)
+                for tok, norm_tok in zip(query_tokens, query_tokens_norm, strict=True)
+            ):
                 continue
 
-        brochure = brochures_map.get(o.brochure_id)
         results.append(
             BrochureOfferOut(
                 id=o.id,
                 brochure_id=o.brochure_id,
                 chain=o.chain,
-                chain_label=brochure.chain_label if brochure else o.chain.title(),
+                chain_label=chain_label,
                 title=o.title,
                 brand=o.brand,
                 description=o.description,
@@ -472,12 +507,15 @@ def list_brochure_offers(
             )
         )
 
-    # Sort matched offers with highest savings first
+    # Sort matched offers with highest savings first, then by regular discount %, then lowest price
     results.sort(
         key=lambda x: (
             x.matched_picnic_id is not None,
             x.in_live_cart,
             x.estimated_savings_cents or 0,
+            (x.regular_price_cents - x.price_cents)
+            if x.regular_price_cents and x.regular_price_cents > x.price_cents
+            else 0,
             -x.price_cents,
         ),
         reverse=True,

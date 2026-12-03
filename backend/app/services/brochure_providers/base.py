@@ -24,13 +24,13 @@ _APP_CONDITION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _UNIT_PRICE_RE = re.compile(
-    r"(?:(?P<qty>100|1000|1)\s*(?P<unit>kg|g|l|ml|stück|stk|st\.?)\s*[=:]\s*(?P<price>\d+[.,]\d{1,2})\s*€?)"
-    r"|(?:(?P<price2>\d+[.,]\d{1,2})\s*€?\s*/\s*(?P<qty2>100|1000|1)?\s*(?P<unit2>kg|g|l|ml|stück|stk|st\.?))",
+    r"(?:(?P<qty>100|1000|1)\s*(?P<unit>kg|g|l|ml|stück|stk|st\.?)\s*[=:]\s*€?\s*(?P<price>\d+[.,]\d{1,2})\s*€?)"
+    r"|(?:€?\s*(?P<price2>\d+[.,]\d{1,2})\s*€?\s*/\s*(?P<qty2>100|1000|1)?\s*(?P<unit2>kg|g|l|ml|stück|stk|st\.?))",
     re.IGNORECASE,
 )
 
 _PACK_WEIGHT_RE = re.compile(
-    r"(?:(?P<mult>\d+)\s*[x×]\s*)?(?P<val>\d+(?:[.,]\d+)?)\s*(?P<unit>kg|g|ml|l|liter)\b",
+    r"(?:(?P<mult>\d+)\s*[x×]\s*)?(?P<val>\d+(?:[.,]\d+)?)\s*-?\s*(?P<unit>kg|g|ml|l|liter)\b",
     re.IGNORECASE,
 )
 
