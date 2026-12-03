@@ -573,3 +573,215 @@ class StatsResponse(BaseModel):
     price_changes: list[PriceChangeItem] = Field(default_factory=list)
     protein_value_leaders: list[ProteinValueItem] = Field(default_factory=list)
     habits: ShoppingHabits = Field(default_factory=ShoppingHabits)
+
+
+# --- Local Supermarket Deals & Brochures schemas ---
+
+TransportModeType = Literal["car", "ev", "bike", "walk"]
+
+
+class LLMOfferMatchItem(BaseModel):
+    offer_id: int
+    picnic_id: str | None = None
+    match_type: Literal["exact", "similar", "category", "none"] = "none"
+    confidence: float = Field(ge=0.0, le=1.0, default=0.0)
+    reason: str = Field(max_length=200, default="")
+
+
+class LLMOfferMatchBatchResponse(BaseModel):
+    matches: list[LLMOfferMatchItem] = Field(default_factory=list)
+
+
+class DealsConfigOut(BaseModel):
+    configured: bool = False
+    postal_code: str = ""
+    street: str = ""
+    city: str = ""
+    lat: float | None = None
+    lon: float | None = None
+    radius_km: float = 8.0
+    transport_mode: TransportModeType = "car"
+    fuel_consumption: float = 7.0
+    fuel_price_eur: float = 1.75
+    wear_eur_per_km: float = 0.0
+    hourly_time_value_eur: float = 15.0
+    default_shop_minutes: int = 20
+    minutes_per_item: float = 1.0
+    include_app_prices: bool = True
+    use_cart_boost: bool = True
+    last_sync_at: str | None = None
+
+
+class DealsLocationRequest(BaseModel):
+    postal_code: str = Field(min_length=4, max_length=12)
+    street: str = Field(default="", max_length=160)
+    city: str = Field(default="", max_length=120)
+    radius_km: float = Field(default=8.0, ge=1.0, le=30.0)
+    sync_brochures: bool = True
+
+
+class DealsWeightingPatchRequest(BaseModel):
+    radius_km: float | None = Field(default=None, ge=1.0, le=30.0)
+    transport_mode: TransportModeType | None = None
+    fuel_consumption: float | None = Field(default=None, ge=0.0, le=40.0)
+    fuel_price_eur: float | None = Field(default=None, ge=0.0, le=5.0)
+    wear_eur_per_km: float | None = Field(default=None, ge=0.0, le=1.5)
+    hourly_time_value_eur: float | None = Field(default=None, ge=0.0, le=100.0)
+    default_shop_minutes: int | None = Field(default=None, ge=5, le=120)
+    minutes_per_item: float | None = Field(default=None, ge=0.0, le=10.0)
+    include_app_prices: bool | None = None
+    use_cart_boost: bool | None = None
+
+
+class DealsStorePatchRequest(BaseModel):
+    enabled: bool | None = None
+    estimated_shop_minutes: int | None = Field(default=None, ge=5, le=120)
+
+
+class DealsImportRequest(BaseModel):
+    raw_text: str = Field(min_length=3, max_length=200000)
+
+
+class ProviderDiagnosticOut(BaseModel):
+    provider_name: str
+    status: str
+    message: str
+    brochure_count: int = 0
+    offer_count: int = 0
+    fetched_at: str | None = None
+
+
+class MatchedOfferOut(BaseModel):
+    match_id: int
+    offer_id: int
+    chain: str
+    chain_label: str
+    offer_title: str
+    brand: str | None = None
+    description: str | None = None
+    category: str | None = None
+    price_cents: int
+    regular_price_cents: int | None = None
+    unit_price_text: str | None = None
+    requires_app: bool = False
+    app_condition: str | None = None
+    valid_from: date | None = None
+    valid_until: date | None = None
+    image_url: str | None = None
+    brochure_url: str | None = None
+    page_number: int | None = None
+    picnic_id: str
+    picnic_name: str
+    picnic_bucket: str
+    picnic_unit_quantity: str | None = None
+    picnic_purchase_count: int = 0
+    picnic_ref_price_cents: int = 0
+    estimated_savings_cents: int = 0
+    weighted_savings_cents: int = 0
+    savings_pct: float = 0.0
+    habit_weight: float = 0.5
+    in_live_cart: bool = False
+    match_type: str = "similar"
+    match_source: str = "rule"
+    confidence: float = 0.0
+    reason: str = ""
+
+
+class RankedSupermarketOut(BaseModel):
+    supermarket_id: int
+    chain: str
+    chain_label: str
+    name: str
+    address: str | None = None
+    distance_km: float
+    round_trip_km: float
+    drive_minutes_one_way: float
+    drive_minutes_round_trip: float
+    distance_source: str
+    estimated_shop_minutes: int
+    in_store_minutes: float
+    total_duration_minutes: float
+    enabled: bool
+    brochure_count: int = 0
+    total_offer_count: int = 0
+    matched_product_count: int = 0
+    cart_match_count: int = 0
+    healthy_match_count: int = 0
+    gross_savings_cents: int = 0
+    max_gross_savings_cents: int = 0
+    fuel_cost_cents: int = 0
+    time_cost_cents: int = 0
+    net_benefit_cents: int = 0
+    recommendation_score: int = 0
+    verdict: str = ""
+    brochure_url: str | None = None
+    top_matches: list[MatchedOfferOut] = Field(default_factory=list)
+
+
+class PicnicBaselineOut(BaseModel):
+    distance_km: float = 0.0
+    fuel_cost_cents: int = 0
+    total_duration_minutes: float = 5.0
+    time_cost_cents: int = 0
+    net_benefit_cents: int = 0
+    summary: str = ""
+
+
+class BrochureOut(BaseModel):
+    id: int
+    chain: str
+    chain_label: str
+    title: str
+    valid_from: date | None = None
+    valid_until: date | None = None
+    source_provider: str
+    viewer_url: str | None = None
+    cover_image_url: str | None = None
+    offer_count: int = 0
+    matched_offer_count: int = 0
+    fetched_at: datetime
+
+
+class BrochureOfferOut(BaseModel):
+    id: int
+    brochure_id: int
+    chain: str
+    chain_label: str
+    title: str
+    brand: str | None = None
+    description: str | None = None
+    category: str | None = None
+    price_cents: int
+    regular_price_cents: int | None = None
+    unit_price_text: str | None = None
+    requires_app: bool = False
+    app_condition: str | None = None
+    valid_from: date | None = None
+    valid_until: date | None = None
+    image_url: str | None = None
+    brochure_url: str | None = None
+    page_number: int | None = None
+    matched_picnic_id: str | None = None
+    matched_picnic_name: str | None = None
+    matched_picnic_bucket: str | None = None
+    estimated_savings_cents: int | None = None
+    savings_pct: float | None = None
+    in_live_cart: bool = False
+
+
+class DealsOverviewResponse(BaseModel):
+    demo_mode: bool = False
+    config: DealsConfigOut = Field(default_factory=DealsConfigOut)
+    recommended_choice: Literal["supermarket", "picnic", "unconfigured"] = "unconfigured"
+    recommended_supermarket: RankedSupermarketOut | None = None
+    recommendation_headline: str = ""
+    recommendation_detail: str = ""
+    picnic_baseline: PicnicBaselineOut = Field(default_factory=PicnicBaselineOut)
+    supermarkets: list[RankedSupermarketOut] = Field(default_factory=list)
+    brochures: list[BrochureOut] = Field(default_factory=list)
+    top_deals: list[MatchedOfferOut] = Field(default_factory=list)
+    providers: list[ProviderDiagnosticOut] = Field(default_factory=list)
+    total_brochures: int = 0
+    total_offers: int = 0
+    total_matches: int = 0
+

@@ -36,12 +36,31 @@ KEY_OIDC_CLIENT_SECRET = "oidc_client_secret"
 KEY_OIDC_ALLOWED_EMAILS = "oidc_allowed_emails"
 KEY_OIDC_PROVIDER_NAME = "oidc_provider_name"
 
+KEY_DEALS_POSTAL_CODE = "deals_postal_code"
+KEY_DEALS_STREET = "deals_street"
+KEY_DEALS_CITY = "deals_city"
+KEY_DEALS_LAT = "deals_lat"
+KEY_DEALS_LON = "deals_lon"
+KEY_DEALS_RADIUS_KM = "deals_radius_km"
+KEY_DEALS_TRANSPORT_MODE = "deals_transport_mode"
+KEY_DEALS_FUEL_CONSUMPTION = "deals_fuel_consumption"
+KEY_DEALS_FUEL_PRICE_EUR = "deals_fuel_price_eur"
+KEY_DEALS_WEAR_EUR_PER_KM = "deals_wear_eur_per_km"
+KEY_DEALS_TIME_VALUE_EUR_H = "deals_time_value_eur_h"
+KEY_DEALS_DEFAULT_SHOP_MINUTES = "deals_default_shop_minutes"
+KEY_DEALS_MINUTES_PER_ITEM = "deals_minutes_per_item"
+KEY_DEALS_INCLUDE_APP_PRICES = "deals_include_app_prices"
+KEY_DEALS_USE_CART_BOOST = "deals_use_cart_boost"
+KEY_DEALS_LAST_SYNC_AT = "deals_last_sync_at"
+KEY_DEALS_PROVIDER_STATUS_JSON = "deals_provider_status_json"
+
 SECRET_KEYS = {
     KEY_PICNIC_AUTH_TOKEN,
     KEY_MEALIE_API_TOKEN,
     KEY_LLM_API_KEY,
     KEY_API_KEY,
     KEY_OIDC_CLIENT_SECRET,
+    KEY_DEALS_STREET,
 }
 
 
@@ -167,5 +186,66 @@ def get_effective_oidc_config(db: Session, cfg: Settings | None = None) -> dict[
         "allowed_emails_raw": allowed_raw,
         "provider_name": provider_name,
     }
+
+
+def _parse_bool_setting(db: Session, key: str, default: bool) -> bool:
+    raw = get_setting(db, key)
+    if raw == "":
+        return default
+    return raw.lower() in ("true", "1", "yes")
+
+
+def _parse_optional_float(db: Session, key: str) -> float | None:
+    raw = get_setting(db, key)
+    if raw == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def get_effective_deals_config(db: Session) -> dict[str, object]:
+    postal_code = get_setting(db, KEY_DEALS_POSTAL_CODE, "").strip()
+    street = get_setting(db, KEY_DEALS_STREET, "").strip()
+    city = get_setting(db, KEY_DEALS_CITY, "").strip()
+    lat = _parse_optional_float(db, KEY_DEALS_LAT)
+    lon = _parse_optional_float(db, KEY_DEALS_LON)
+    transport_mode = get_setting(db, KEY_DEALS_TRANSPORT_MODE, "car").strip().lower()
+    if transport_mode not in ("car", "ev", "bike", "walk"):
+        transport_mode = "car"
+
+    return {
+        "configured": bool(postal_code and lat is not None and lon is not None),
+        "postal_code": postal_code,
+        "street": street,
+        "city": city,
+        "lat": lat,
+        "lon": lon,
+        "radius_km": max(1.0, min(30.0, _parse_float_setting(db, KEY_DEALS_RADIUS_KM, 8.0))),
+        "transport_mode": transport_mode,
+        "fuel_consumption": max(
+            0.0, min(40.0, _parse_float_setting(db, KEY_DEALS_FUEL_CONSUMPTION, 7.0))
+        ),
+        "fuel_price_eur": max(
+            0.0, min(5.0, _parse_float_setting(db, KEY_DEALS_FUEL_PRICE_EUR, 1.75))
+        ),
+        "wear_eur_per_km": max(
+            0.0, min(1.5, _parse_float_setting(db, KEY_DEALS_WEAR_EUR_PER_KM, 0.0))
+        ),
+        "hourly_time_value_eur": max(
+            0.0, min(100.0, _parse_float_setting(db, KEY_DEALS_TIME_VALUE_EUR_H, 15.0))
+        ),
+        "default_shop_minutes": max(
+            5, min(120, int(round(_parse_float_setting(db, KEY_DEALS_DEFAULT_SHOP_MINUTES, 20.0))))
+        ),
+        "minutes_per_item": max(
+            0.0, min(10.0, _parse_float_setting(db, KEY_DEALS_MINUTES_PER_ITEM, 1.0))
+        ),
+        "include_app_prices": _parse_bool_setting(db, KEY_DEALS_INCLUDE_APP_PRICES, True),
+        "use_cart_boost": _parse_bool_setting(db, KEY_DEALS_USE_CART_BOOST, True),
+        "last_sync_at": get_setting(db, KEY_DEALS_LAST_SYNC_AT, "").strip() or None,
+    }
+
 
 

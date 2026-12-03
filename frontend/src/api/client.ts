@@ -590,6 +590,239 @@ export const api = {
     request<{ status: string; results: Record<string, unknown> }>('/api/v1/sync', {
       method: 'POST',
     }),
+  getDealsOverview: () => request<DealsOverviewResponse>('/api/v1/deals/overview'),
+  getDealsOffers: (params?: {
+    chain?: string
+    q?: string
+    only_matched?: boolean
+    only_healthy?: boolean
+    hide_app_only?: boolean
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.chain && params.chain !== 'all') qs.set('chain', params.chain)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.only_matched) qs.set('only_matched', 'true')
+    if (params?.only_healthy) qs.set('only_healthy', 'true')
+    if (params?.hide_app_only) qs.set('hide_app_only', 'true')
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<BrochureOfferItem[]>(`/api/v1/deals/offers${suffix}`)
+  },
+  saveDealsLocation: (payload: {
+    postal_code: string
+    street?: string
+    city?: string
+    radius_km?: number
+    sync_brochures?: boolean
+  }) =>
+    request<DealsOverviewResponse>('/api/v1/deals/location', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  syncDeals: () =>
+    request<DealsOverviewResponse>('/api/v1/deals/sync', {
+      method: 'POST',
+    }),
+  updateDealsSettings: (payload: {
+    radius_km?: number
+    transport_mode?: TransportMode
+    fuel_consumption?: number
+    fuel_price_eur?: number
+    wear_eur_per_km?: number
+    hourly_time_value_eur?: number
+    default_shop_minutes?: number
+    minutes_per_item?: number
+    include_app_prices?: boolean
+    use_cart_boost?: boolean
+  }) =>
+    request<DealsOverviewResponse>('/api/v1/deals/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  patchDealsStore: (
+    storeId: number,
+    payload: { enabled?: boolean; estimated_shop_minutes?: number },
+  ) =>
+    request<DealsOverviewResponse>(`/api/v1/deals/stores/${storeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  dismissOfferMatch: (matchId: number) =>
+    request<DealsOverviewResponse>(`/api/v1/deals/matches/${matchId}/dismiss`, {
+      method: 'PATCH',
+    }),
+  importDeals: (raw_text: string) =>
+    request<DealsOverviewResponse>('/api/v1/deals/import', {
+      method: 'POST',
+      body: JSON.stringify({ raw_text }),
+    }),
+}
+
+export type TransportMode = 'car' | 'ev' | 'bike' | 'walk'
+
+export interface DealsConfig {
+  configured: boolean
+  postal_code: string
+  street: string
+  city: string
+  lat: number | null
+  lon: number | null
+  radius_km: number
+  transport_mode: TransportMode
+  fuel_consumption: number
+  fuel_price_eur: number
+  wear_eur_per_km: number
+  hourly_time_value_eur: number
+  default_shop_minutes: number
+  minutes_per_item: number
+  include_app_prices: boolean
+  use_cart_boost: boolean
+  last_sync_at: string | null
+}
+
+export interface ProviderDiagnostic {
+  provider_name: string
+  status: string
+  message: string
+  brochure_count: number
+  offer_count: number
+  fetched_at: string | null
+}
+
+export interface MatchedOffer {
+  match_id: number
+  offer_id: number
+  chain: string
+  chain_label: string
+  offer_title: string
+  brand: string | null
+  description: string | null
+  category: string | null
+  price_cents: number
+  regular_price_cents: number | null
+  unit_price_text: string | null
+  requires_app: boolean
+  app_condition: string | null
+  valid_from: string | null
+  valid_until: string | null
+  image_url: string | null
+  brochure_url: string | null
+  page_number: number | null
+  picnic_id: string
+  picnic_name: string
+  picnic_bucket: string
+  picnic_unit_quantity: string | null
+  picnic_purchase_count: number
+  picnic_ref_price_cents: number
+  estimated_savings_cents: number
+  weighted_savings_cents: number
+  savings_pct: number
+  habit_weight: number
+  in_live_cart: boolean
+  match_type: string
+  match_source: string
+  confidence: number
+  reason: string
+}
+
+export interface RankedSupermarket {
+  supermarket_id: number
+  chain: string
+  chain_label: string
+  name: string
+  address: string | null
+  distance_km: number
+  round_trip_km: number
+  drive_minutes_one_way: number
+  drive_minutes_round_trip: number
+  distance_source: string
+  estimated_shop_minutes: number
+  in_store_minutes: number
+  total_duration_minutes: number
+  enabled: boolean
+  brochure_count: number
+  total_offer_count: number
+  matched_product_count: number
+  cart_match_count: number
+  healthy_match_count: number
+  gross_savings_cents: number
+  max_gross_savings_cents: number
+  fuel_cost_cents: number
+  time_cost_cents: number
+  net_benefit_cents: number
+  recommendation_score: number
+  verdict: string
+  brochure_url: string | null
+  top_matches: MatchedOffer[]
+}
+
+export interface PicnicBaseline {
+  distance_km: number
+  fuel_cost_cents: number
+  total_duration_minutes: number
+  time_cost_cents: number
+  net_benefit_cents: number
+  summary: string
+}
+
+export interface BrochureItem {
+  id: number
+  chain: string
+  chain_label: string
+  title: string
+  valid_from: string | null
+  valid_until: string | null
+  source_provider: string
+  viewer_url: string | null
+  cover_image_url: string | null
+  offer_count: number
+  matched_offer_count: number
+  fetched_at: string
+}
+
+export interface BrochureOfferItem {
+  id: number
+  brochure_id: number
+  chain: string
+  chain_label: string
+  title: string
+  brand: string | null
+  description: string | null
+  category: string | null
+  price_cents: number
+  regular_price_cents: number | null
+  unit_price_text: string | null
+  requires_app: boolean
+  app_condition: string | null
+  valid_from: string | null
+  valid_until: string | null
+  image_url: string | null
+  brochure_url: string | null
+  page_number: number | null
+  matched_picnic_id: string | null
+  matched_picnic_name: string | null
+  matched_picnic_bucket: string | null
+  estimated_savings_cents: number | null
+  savings_pct: number | null
+  in_live_cart: boolean
+}
+
+export interface DealsOverviewResponse {
+  demo_mode: boolean
+  config: DealsConfig
+  recommended_choice: 'supermarket' | 'picnic' | 'unconfigured'
+  recommended_supermarket: RankedSupermarket | null
+  recommendation_headline: string
+  recommendation_detail: string
+  picnic_baseline: PicnicBaseline
+  supermarkets: RankedSupermarket[]
+  brochures: BrochureItem[]
+  top_deals: MatchedOffer[]
+  providers: ProviderDiagnostic[]
+  total_brochures: number
+  total_offers: number
+  total_matches: number
 }
 
 export function formatEuro(cents: number): string {

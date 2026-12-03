@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+
+from app.services.brochure_providers import (
+    FetchedOffer,
+    KaufdaProvider,
+    MarktguruProvider,
+    detect_app_condition,
+    normalize_offer_pricing,
+    parse_euro_to_cents,
+    parse_imported_offers,
+)
+from app.services.deal_matcher import _violates_mismatch_guard
+from app.services.geo_service import (
+    NOMINATIM_SEARCH_URL,
+    OSRM_TABLE_URL,
+    OVERPASS_ENDPOINTS,
+    enrich_with_osrm_routes,
+    find_nearby_supermarkets,
+    geocode_address,
+    normalize_chain,
+)
+
+
+def test_chain_normalization_and_price_parsers() -> None:
+    assert normalize_chain("Lidl Filiale 123", "Lidl")[:2] == ("lidl", "Lidl")
+    assert normalize_chain("ALDI SÜD", None)[:2] == ("aldi_sued", "ALDI Süd")
+    assert normalize_chain("E center Müller", "EDEKA")[:2] == ("edeka", "EDEKA")
+    assert normalize_chain("Kaufland", "Kaufland")[2] == 30
+
+    assert parse_euro_to_cents("1,49 €") == 149
+    assert parse_euro_to_cents("2.-") == 200
+    assert parse_euro_to_cents(3.99) == 399
+    assert parse_euro_to_cents("") is None
+
+    req, cond = detect_app_condition("Nur mit Lidl Plus App", None)
+    assert req is True
+    assert cond == "Lidl Plus App"
+
+    offer = normalize_offer_pricing(
+        FetchedOffer(
+            external_id="t1",
+            chain="lidl",
+            title="Arla Skyr Natur 500 g",
+            price_cents=119,
+            unit_price_text="1 kg = 2,38 €",
+        )
+    )
+    assert offer.pack_weight_g == 500.0
+    assert offer.normalized_unit == "kg"
+    assert offer.normalized_price_cents_per_unit == 238
+
+
+def test_mismatch_guard_prevents_false_positives() -> None:
+    assert _violates_mismatch_guard("Rispentomaten aromatisch", "Heinz Tomatenketchup 500ml") is True
+    assert _violates_mismatch_guard("Rispentomaten aromatisch", "Rispentomaten frisch 500g") is False
+    assert _violates_mismatch_guard("Bio Haferflocken Zart", "Oatly Haferdrink Barista 1l") is True
+
+
+def test_import_provider_text_and_json() -> None:
+    brochures = parse_imported_offers(
+        """
+        # Kommentar
+        Lidl | Arla Skyr Natur 500 g | 1,09 € | 1,89 € | Lidl Plus
+        REWE | Bio Brokkoli 500 g | 1,29 € | 2,29 €
+        """
+    )
+    assert len(brochures) == 2
+    by_chain = {b.chain: b for b in brochures}
+    assert by_chain["lidl"].offers[0].price_cents == 109
+    assert by_chain["lidl"].offers[0].requires_app is True
+    assert by_chain["rewe"].offers[0].regular_price_cents == 229
+
+    json_brochures = parse_imported_offers(
+        '[{"supermarket":"ALDI Süd","title":"Bio Naturtofu 400 g","price":"1,49 €","regular_price":"2,49 €"}]'
+    )
+    assert len(json_brochures) == 1
+    assert json_brochures[0].chain == "aldi_sued"
+    assert json_brochures[0].offers[0].normalized_price_cents_per_unit == 372
+
+
+@pytest.mark.asyncio
+async def test_geo_service_geocode_overpass_and_osrm_mocked() -> None:
+    with respx.mock:
+        respx.get(NOMINATIM_SEARCH_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "lat": "50.9375",
+                        "lon": "6.9603",
+                        "display_name": "Schildergasse, 50667 Köln",
+                        "address": {"postcode": "50667", "city": "Köln"},
+                    }
+                ],
+            )
+        )
+        respx.post(OVERPASS_ENDPOINTS[0]).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "node",
+                            "id": 1001,
+                            "lat": 50.945,
+                            "lon": 6.950,
+                            "tags": {
+                                "shop": "discount",
+                                "name": "Lidl",
+                                "brand": "Lidl",
+                                "addr:street": "Venloer Str.",
+                                "addr:housenumber": "50",
+                                "addr:postcode": "50672",
+                                "addr:city": "Köln",
+                            },
+                        },
+                        {
+                            "type": "way",
+                            "id": 2002,
+                            "center": {"lat": 50.932, "lon": 6.940},
+                            "tags": {"shop": "supermarket", "name": "REWE City"},
+                        },
+                    ]
+                },
+            )
+        )
+        respx.get(url__startswith=OSRM_TABLE_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "code": "Ok",
+                    "distances": [[1650.0, 2400.0]],
+                    "durations": [[300.0, 480.0]],
+                },
+            )
+        )
+
+        loc = await geocode_address("50667", street="Schildergasse")
+        assert loc.postal_code == "50667"
+        assert loc.city == "Köln"
+
+        stores = await find_nearby_supermarkets(loc.lat, loc.lon, radius_km=5.0)
+        assert len(stores) == 2
+        enriched = await enrich_with_osrm_routes(loc.lat, loc.lon, stores)
+        assert all(s.distance_source == "osrm" for s in enriched)
+        assert enriched[0].distance_km == 1.65
+        assert enriched[0].drive_minutes == 5.0
+
+
+@pytest.mark.asyncio
+async def test_kaufda_and_marktguru_providers_mocked() -> None:
+    with respx.mock:
+        respx.get("https://www.kaufda.de/webapp/api/slots/brochureSearch").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "brochures": [
+                        {
+                            "id": "b1",
+                            "title": "Lidl Prospekt KW49",
+                            "publisher": {"name": "Lidl"},
+                            "validFrom": "2026-12-01",
+                            "validUntil": "2026-12-06",
+                        }
+                    ]
+                },
+            )
+        )
+        respx.get("https://www.kaufda.de/webapp/api/slots/offerSearch").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "offers": [
+                        {
+                            "id": "o1",
+                            "title": "Arla Skyr Natur 500 g",
+                            "price": 1.19,
+                            "regularPrice": 1.89,
+                            "publisher": {"name": "Lidl"},
+                        }
+                    ]
+                },
+            )
+        )
+        k_res = await KaufdaProvider().fetch(
+            postal_code="50667", lat=50.9375, lon=6.9603, chains=["lidl"]
+        )
+        assert k_res.status == "ok"
+        assert len(k_res.brochures) == 1
+        assert len(k_res.brochures[0].offers) == 1
+
+    with respx.mock:
+        respx.get("https://www.kaufda.de/webapp/api/slots/brochureSearch").mock(
+            return_value=httpx.Response(403, text="Forbidden")
+        )
+        blocked_res = await KaufdaProvider().fetch(
+            postal_code="50667", lat=50.9375, lon=6.9603, chains=["lidl"]
+        )
+        assert blocked_res.status == "blocked"
+
+    with respx.mock:
+        respx.get("https://api.marktguru.de/api/v1/offers/search").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": 9001,
+                            "price": 1.29,
+                            "oldPrice": 2.19,
+                            "quantity": 500,
+                            "unit": {"shortName": "g"},
+                            "product": {"name": "Bio Brokkoli"},
+                            "advertisers": [{"name": "REWE"}],
+                        }
+                    ]
+                },
+            )
+        )
+        m_res = await MarktguruProvider().fetch(
+            postal_code="50667", lat=50.9375, lon=6.9603, chains=["rewe"]
+        )
+        assert m_res.status == "ok"
+        assert m_res.brochures[0].chain == "rewe"
+        assert m_res.brochures[0].offers[0].price_cents == 129
+
+
+def test_deals_api_demo_overview_weighting_and_interactions(client: TestClient) -> None:
+    # Demo mode seeds supermarkets, brochures, and matches on startup
+    resp = client.get("/api/v1/deals/overview")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["demo_mode"] is True
+    assert data["config"]["configured"] is True
+    assert len(data["supermarkets"]) == 5
+    assert data["total_brochures"] == 5
+    assert data["total_offers"] >= 30
+    assert data["total_matches"] >= 15
+
+    # With 0 €/h time value and bike (0 € fuel), best supermarket MUST beat Picnic
+    resp_bike = client.patch(
+        "/api/v1/deals/settings",
+        json={"transport_mode": "bike", "hourly_time_value_eur": 0.0},
+    )
+    assert resp_bike.status_code == 200
+    bike_data = resp_bike.json()
+    assert bike_data["recommended_choice"] == "supermarket"
+    assert bike_data["recommended_supermarket"]["fuel_cost_cents"] == 0
+    assert bike_data["recommended_supermarket"]["time_cost_cents"] == 0
+    assert bike_data["recommended_supermarket"]["net_benefit_cents"] > 0
+
+    # With very high time value (60 €/h) & expensive car fuel, Picnic baseline wins honestly
+    resp_busy = client.patch(
+        "/api/v1/deals/settings",
+        json={
+            "transport_mode": "car",
+            "fuel_consumption": 9.5,
+            "fuel_price_eur": 2.0,
+            "hourly_time_value_eur": 60.0,
+        },
+    )
+    assert resp_busy.status_code == 200
+    busy_data = resp_busy.json()
+    assert busy_data["recommended_choice"] == "picnic"
+    assert busy_data["recommended_supermarket"]["fuel_cost_cents"] > 0
+    assert busy_data["recommended_supermarket"]["time_cost_cents"] > 0
+
+    # Toggle app prices off and verify app-only offers disappear from matches
+    resp_no_app = client.patch("/api/v1/deals/settings", json={"include_app_prices": False})
+    assert resp_no_app.status_code == 200
+    for deal in resp_no_app.json()["top_deals"]:
+        assert deal["requires_app"] is False
+
+    # Override a store's shopping duration & disable it
+    first_store_id = data["supermarkets"][0]["supermarket_id"]
+    resp_store = client.patch(
+        f"/api/v1/deals/stores/{first_store_id}",
+        json={"estimated_shop_minutes": 35, "enabled": False},
+    )
+    assert resp_store.status_code == 200
+    updated_store = next(
+        s for s in resp_store.json()["supermarkets"] if s["supermarket_id"] == first_store_id
+    )
+    assert updated_store["enabled"] is False
+    assert updated_store["estimated_shop_minutes"] == 35
+
+    # Re-enable store and dismiss a match
+    client.patch(f"/api/v1/deals/stores/{first_store_id}", json={"enabled": True})
+    first_match_id = bike_data["top_deals"][0]["match_id"]
+    resp_dismiss = client.patch(f"/api/v1/deals/matches/{first_match_id}/dismiss")
+    assert resp_dismiss.status_code == 200
+    assert all(d["match_id"] != first_match_id for d in resp_dismiss.json()["top_deals"])
+
+    # Searchable offers endpoint
+    resp_offers = client.get("/api/v1/deals/offers", params={"q": "Skyr", "only_matched": True})
+    assert resp_offers.status_code == 200
+    offers = resp_offers.json()
+    assert len(offers) >= 1
+    assert all("skyr" in o["title"].lower() for o in offers)
+
+    # Manual import endpoint
+    resp_import = client.post(
+        "/api/v1/deals/import",
+        json={"raw_text": "PENNY | Bio Brokkoli 500 g | 0,99 € | 2,29 €"},
+    )
+    assert resp_import.status_code == 200
+    imported = resp_import.json()
+    assert any(b["chain"] == "penny" for b in imported["brochures"])

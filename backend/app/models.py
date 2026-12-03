@@ -183,3 +183,124 @@ class SyncRun(Base):
     status: Mapped[str] = mapped_column(String(32), default="running", nullable=False)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class LocalSupermarket(Base):
+    __tablename__ = "local_supermarkets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    osm_id: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True)
+    chain: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    chain_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    address: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    postal_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lat: Mapped[float] = mapped_column(Float, nullable=False)
+    lon: Mapped[float] = mapped_column(Float, nullable=False)
+    distance_km: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    drive_minutes: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    distance_source: Mapped[str] = mapped_column(String(32), default="haversine", nullable=False)
+    estimated_shop_minutes: Mapped[int] = mapped_column(Integer, default=20, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    brochures: Mapped[list[Brochure]] = relationship(back_populates="supermarket")
+
+
+class Brochure(Base):
+    __tablename__ = "brochures"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_id: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    chain: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    chain_label: Mapped[str] = mapped_column(String(128), nullable=False)
+    supermarket_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("local_supermarkets.id", ondelete="SET NULL"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    valid_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    source_provider: Mapped[str] = mapped_column(String(32), default="demo", nullable=False)
+    viewer_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    cover_image_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    offer_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    supermarket: Mapped[LocalSupermarket | None] = relationship(back_populates="brochures")
+    offers: Mapped[list[BrochureOffer]] = relationship(
+        back_populates="brochure", cascade="all, delete-orphan"
+    )
+
+
+class BrochureOffer(Base):
+    __tablename__ = "brochure_offers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    brochure_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("brochures.id", ondelete="CASCADE"), nullable=False
+    )
+    external_id: Mapped[str] = mapped_column(String(128), index=True, nullable=False)
+    chain: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    brand: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    regular_price_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    unit_price_text: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    normalized_unit: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    normalized_price_cents_per_unit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pack_weight_g: Mapped[float | None] = mapped_column(Float, nullable=True)
+    requires_app: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    app_condition: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    valid_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    brochure: Mapped[Brochure] = relationship(back_populates="offers")
+    matches: Mapped[list[OfferMatch]] = relationship(
+        back_populates="offer", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (Index("ix_brochure_offers_brochure_id", "brochure_id"),)
+
+
+class OfferMatch(Base):
+    __tablename__ = "offer_matches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    offer_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("brochure_offers.id", ondelete="CASCADE"), nullable=False
+    )
+    picnic_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("products.picnic_id", ondelete="CASCADE"), nullable=False
+    )
+    match_type: Mapped[str] = mapped_column(String(32), default="similar", nullable=False)
+    match_source: Mapped[str] = mapped_column(String(32), default="rule", nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    picnic_ref_price_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    picnic_unit_price_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    estimated_savings_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    savings_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    habit_weight: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
+    in_live_cart: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    dismissed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    matched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+
+    offer: Mapped[BrochureOffer] = relationship(back_populates="matches")
+    product: Mapped[Product] = relationship()
+
+    __table_args__ = (
+        Index("ix_offer_matches_offer_id", "offer_id"),
+        Index("ix_offer_matches_picnic_id", "picnic_id"),
+    )
+

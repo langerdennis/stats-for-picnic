@@ -26,6 +26,7 @@ from app.schemas import (
     SettingsStatusResponse,
     SyncRunOut,
 )
+from app.services.deals_service import clear_demo_deals_data, seed_demo_deals_data
 from app.services.enrichment import enrich_pending_products
 from app.services.llm_enrichment import LLMEnrichmentError, test_llm_connection
 from app.services.mealie_service import (
@@ -201,6 +202,9 @@ def update_app_settings(
         if body.demo_mode:
             seed_demo_picnic_data(db)
             seed_demo_mealie_data(db)
+            seed_demo_deals_data(db)
+        else:
+            clear_demo_deals_data(db)
 
     if body.sync_interval_minutes is not None:
         set_setting(db, KEY_SYNC_INTERVAL_MINUTES, str(body.sync_interval_minutes))

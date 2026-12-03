@@ -1,8 +1,21 @@
-import { Eye, EyeOff, Plus, RefreshCw, Search, SlidersHorizontal, Sparkles } from 'lucide-react'
+import {
+  Eye,
+  EyeOff,
+  Package,
+  Plus,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Tag,
+} from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api, type BucketType, type Product } from '../api/client'
 import { BUCKET_LABELS, BucketBadge, NovaBadge } from '../components/BucketBadge'
+import { DealsView } from '../components/DealsView'
 import { ProductThumb } from '../components/ProductThumb'
+
+export type ProductsSubTab = 'catalog' | 'deals'
 
 const BUCKET_OPTIONS: BucketType[] = [
   'produce',
@@ -15,6 +28,8 @@ const BUCKET_OPTIONS: BucketType[] = [
 ]
 
 interface Props {
+  initialSubTab?: ProductsSubTab
+  onSubTabChange?: (sub: ProductsSubTab) => void
   onCartCountChange?: (count: number) => void
 }
 
@@ -25,11 +40,25 @@ interface NutritionDraft {
   sugar: string
 }
 
-export function ProductsPage({ onCartCountChange }: Props) {
+export function ProductsPage({
+  initialSubTab = 'catalog',
+  onSubTabChange,
+  onCartCountChange,
+}: Props) {
+  const [subTab, setSubTab] = useState<ProductsSubTab>(initialSubTab)
   const [products, setProducts] = useState<Product[]>([])
   const [search, setSearch] = useState('')
   const [bucketFilter, setBucketFilter] = useState<string>('all')
   const [ignoredFilter, setIgnoredFilter] = useState<'all' | 'only' | 'exclude' | 'pending'>('all')
+
+  useEffect(() => {
+    setSubTab(initialSubTab)
+  }, [initialSubTab])
+
+  const switchSubTab = (next: ProductsSubTab) => {
+    setSubTab(next)
+    onSubTabChange?.(next)
+  }
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState<NutritionDraft>({
     weight: '',
@@ -185,17 +214,52 @@ export function ProductsPage({ onCartCountChange }: Props) {
         </div>
       )}
 
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      {/* Header + Segmented Switch: Mein Katalog | Angebote & Prospekte */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-[#18181B]">Produktkatalog & Regeln</h2>
+          <h2 className="text-base font-semibold text-[#18181B]">
+            {subTab === 'deals' ? 'Angebote & Prospekte in deiner Nähe' : 'Produktkatalog & Regeln'}
+          </h2>
           <p className="text-xs text-zinc-500">
-            Jedes Picnic-Produkt wird einmalig angereichert. Manuelle Änderungen haben immer Vorrang.
+            {subTab === 'deals'
+              ? 'Supermarkt-Prospekte aus deiner Umgebung, abgeglichen mit deinem Kaufverhalten, Entfernung, Sprit & Zeit.'
+              : `Jedes Picnic-Produkt wird einmalig angereichert (${products.length} Produkte). Manuelle Änderungen haben immer Vorrang.`}
           </p>
         </div>
-        <span className="text-xs text-zinc-400 tabular-nums">{products.length} Produkte</span>
+
+        <div className="inline-flex p-1 rounded-xl bg-white border border-[#E5E4DF] gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => switchSubTab('catalog')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+              subTab === 'catalog'
+                ? 'bg-[#18181B] text-white'
+                : 'text-zinc-600 hover:bg-[#FAF9F6]'
+            }`}
+          >
+            <Package className="w-3.5 h-3.5" />
+            Mein Katalog
+          </button>
+          <button
+            type="button"
+            onClick={() => switchSubTab('deals')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+              subTab === 'deals'
+                ? 'bg-[#18181B] text-white'
+                : 'text-zinc-600 hover:bg-[#FAF9F6]'
+            }`}
+          >
+            <Tag className="w-3.5 h-3.5" />
+            Angebote & Prospekte
+          </button>
+        </div>
       </div>
 
-      {/* Pending Enrichment Banner */}
+      {subTab === 'deals' ? (
+        <DealsView />
+      ) : (
+        <>
+          {/* Pending Enrichment Banner */}
       {pendingCount > 0 && (
         <div className="bg-[#2E7D5B]/8 border border-[#2E7D5B]/25 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs text-[#1F5A41]">
@@ -514,6 +578,8 @@ export function ProductsPage({ onCartCountChange }: Props) {
           })
         )}
       </div>
+        </>
+      )}
     </div>
   )
 }

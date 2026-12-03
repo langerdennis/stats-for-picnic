@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   KeyRound,
+  MapPin,
   Monitor,
   RefreshCw,
   ShieldCheck,
@@ -16,7 +17,13 @@ import {
   Wand2,
 } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
-import { api, type ScoringTargets, type SettingsStatus } from '../api/client'
+import {
+  api,
+  type DealsConfig,
+  type ScoringTargets,
+  type SettingsStatus,
+  type TransportMode,
+} from '../api/client'
 
 interface Props {
   onDemoModeChange?: (demo: boolean) => void
@@ -85,7 +92,7 @@ function CollapsibleCard({
   )
 }
 
-type SectionKey = 'app' | 'picnic' | 'oidc' | 'llm' | 'mealie' | 'tesserae'
+type SectionKey = 'app' | 'picnic' | 'deals' | 'oidc' | 'llm' | 'mealie' | 'tesserae'
 
 export function SettingsPage({ onDemoModeChange }: Props) {
   const [status, setStatus] = useState<SettingsStatus | null>(null)
@@ -94,11 +101,24 @@ export function SettingsPage({ onDemoModeChange }: Props) {
   const [openSections, setOpenSections] = useState<Record<SectionKey, boolean>>({
     app: false,
     picnic: false,
+    deals: false,
     oidc: false,
     llm: false,
     mealie: false,
     tesserae: false,
   })
+
+  // Local supermarket deals form state
+  const [dealsConfig, setDealsConfig] = useState<DealsConfig | null>(null)
+  const [dealsPlz, setDealsPlz] = useState('')
+  const [dealsStreet, setDealsStreet] = useState('')
+  const [dealsRadius, setDealsRadius] = useState(8)
+  const [dealsTransport, setDealsTransport] = useState<TransportMode>('car')
+  const [dealsConsumption, setDealsConsumption] = useState(7.0)
+  const [dealsFuelPrice, setDealsFuelPrice] = useState(1.75)
+  const [dealsTimeValue, setDealsTimeValue] = useState(15)
+  const [dealsShopMinutes, setDealsShopMinutes] = useState(20)
+  const [dealsSaving, setDealsSaving] = useState(false)
 
   // App runtime settings form state
   const [demoMode, setDemoMode] = useState(false)
@@ -151,8 +171,23 @@ export function SettingsPage({ onDemoModeChange }: Props) {
 
   const load = async () => {
     try {
-      const s = await api.getSettings()
+      const [s, dealsOverview] = await Promise.all([
+        api.getSettings(),
+        api.getDealsOverview().catch(() => null),
+      ])
       setStatus(s)
+      if (dealsOverview?.config) {
+        const dc = dealsOverview.config
+        setDealsConfig(dc)
+        setDealsPlz(dc.postal_code || '')
+        setDealsStreet(dc.street || '')
+        setDealsRadius(dc.radius_km || 8)
+        setDealsTransport(dc.transport_mode)
+        setDealsConsumption(dc.fuel_consumption)
+        setDealsFuelPrice(dc.fuel_price_eur)
+        setDealsTimeValue(dc.hourly_time_value_eur)
+        setDealsShopMinutes(dc.default_shop_minutes)
+      }
       setDemoMode(s.demo_mode)
       setSyncInterval(s.sync_interval_minutes)
       if (s.scoring_targets) {
@@ -315,6 +350,41 @@ export function SettingsPage({ onDemoModeChange }: Props) {
       showMsg('ok', `LLM OK (${res.model} → Test-Bucket: ${res.sample_bucket ?? 'ok'})`)
     } catch (err) {
       showMsg('err', err instanceof Error ? err.message : 'LLM-Test fehlgeschlagen')
+    }
+  }
+
+  const handleSaveDeals = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setDealsSaving(true)
+    try {
+      await api.updateDealsSettings({
+        radius_km: dealsRadius,
+        transport_mode: dealsTransport,
+        fuel_consumption: dealsConsumption,
+        fuel_price_eur: dealsFuelPrice,
+        hourly_time_value_eur: dealsTimeValue,
+        default_shop_minutes: dealsShopMinutes,
+      })
+      if (dealsPlz.trim()) {
+        const res = await api.saveDealsLocation({
+          postal_code: dealsPlz.trim(),
+          street: dealsStreet.trim(),
+          radius_km: dealsRadius,
+          sync_brochures: true,
+        })
+        setDealsConfig(res.config)
+        showMsg(
+          'ok',
+          `Standort gespeichert (${res.config.postal_code}) · ${res.supermarkets.length} Märkte & ${res.total_brochures} Prospekte gefunden.`,
+        )
+      } else {
+        showMsg('ok', 'Gewichtungs-Einstellungen gespeichert.')
+      }
+      await load()
+    } catch (err) {
+      showMsg('err', err instanceof Error ? err.message : 'Standort/Gewichtung fehlgeschlagen')
+    } finally {
+      setDealsSaving(false)
     }
   }
 
@@ -1112,6 +1182,153 @@ export function SettingsPage({ onDemoModeChange }: Props) {
             </div>
           )}
         </div>
+      </CollapsibleCard>
+
+      {/* Local Supermarket Deals & Location */}
+      <CollapsibleCard
+        icon={<MapPin className="w-4 h-4" />}
+        title="Standort & Supermarkt-Angebote"
+        subtitle="PLZ, Straße (optional), Spritkosten & Zeitwert für den Prospekt-Vergleich"
+        badge={
+          dealsConfig?.configured
+            ? `PLZ ${dealsConfig.postal_code} · ${dealsConfig.radius_km} km`
+            : 'Optional'
+        }
+        badgeTone={dealsConfig?.configured ? 'sage' : 'neutral'}
+        open={openSections.deals}
+        onToggle={() => toggleSection('deals')}
+      >
+        <form onSubmit={handleSaveDeals} className="space-y-3 pt-3">
+          <p className="text-xs text-zinc-500 leading-relaxed">
+            Postleitzahl und optional die Straße (ohne Hausnummer) genügen. Die Straße wird lokal
+            verschlüsselt gespeichert; an Prospekt-Dienste gehen nur PLZ und gerundete Koordinaten.
+          </p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                Postleitzahl
+              </label>
+              <input
+                type="text"
+                value={dealsPlz}
+                onChange={(e) => setDealsPlz(e.target.value)}
+                placeholder="z. B. 50667"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                Straße (optional)
+              </label>
+              <input
+                type="text"
+                value={dealsStreet}
+                onChange={(e) => setDealsStreet(e.target.value)}
+                placeholder="z. B. Hauptstraße"
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                Suchradius (km)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={30}
+                step={1}
+                value={dealsRadius}
+                onChange={(e) => setDealsRadius(Number(e.target.value) || 8)}
+                className="w-full px-3 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                Verkehrsmittel
+              </label>
+              <select
+                value={dealsTransport}
+                onChange={(e) => setDealsTransport(e.target.value as TransportMode)}
+                className="w-full px-2.5 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              >
+                <option value="car">Auto</option>
+                <option value="ev">E-Auto</option>
+                <option value="bike">Fahrrad</option>
+                <option value="walk">Zu Fuß</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                {dealsTransport === 'ev' ? 'kWh / 100 km' : 'l / 100 km'}
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={40}
+                step={0.5}
+                value={dealsConsumption}
+                onChange={(e) => setDealsConsumption(Number(e.target.value) || 0)}
+                className="w-full px-2.5 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                {dealsTransport === 'ev' ? 'Strom (€/kWh)' : 'Sprit (€/l)'}
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={5}
+                step={0.05}
+                value={dealsFuelPrice}
+                onChange={(e) => setDealsFuelPrice(Number(e.target.value) || 0)}
+                className="w-full px-2.5 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                Zeitwert (€/h)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                step={1}
+                value={dealsTimeValue}
+                onChange={(e) => setDealsTimeValue(Number(e.target.value) || 0)}
+                className="w-full px-2.5 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-zinc-600 mb-1">
+                Einkauf (Min.)
+              </label>
+              <input
+                type="number"
+                min={5}
+                max={120}
+                step={5}
+                value={dealsShopMinutes}
+                onChange={(e) => setDealsShopMinutes(Number(e.target.value) || 20)}
+                className="w-full px-2.5 py-2 text-sm rounded-xl border border-[#E5E4DF] bg-[#FAF9F6]"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="submit"
+              disabled={dealsSaving}
+              className="px-4 py-2 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+            >
+              {dealsSaving ? 'Suche Märkte & Prospekte…' : 'Standort & Gewichtung speichern'}
+            </button>
+          </div>
+        </form>
       </CollapsibleCard>
 
       {/* Recent Sync Runs */}

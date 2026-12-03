@@ -5,11 +5,13 @@ import {
   ChevronUp,
   Clock,
   KeyRound,
+  MapPin,
   PlayCircle,
   Plus,
   RefreshCw,
   ShoppingBag,
   Sparkles,
+  Tag,
   Truck,
   Utensils,
 } from 'lucide-react'
@@ -21,6 +23,7 @@ import {
   formatSlotCutoff,
   formatSlotWindow,
   type DashboardResponse,
+  type DealsOverviewResponse,
 } from '../api/client'
 import { DriversCard } from '../components/DriversCard'
 import { MealieRecipeCard } from '../components/MealieRecipeCard'
@@ -31,6 +34,7 @@ import { TrendChart } from '../components/TrendChart'
 interface Props {
   onNavigate: (tab: 'dashboard' | 'cart' | 'history' | 'products' | 'settings') => void
   onOpenStats?: () => void
+  onOpenDeals?: () => void
   onCartCountChange?: (count: number) => void
   onDemoModeChange?: (demo: boolean) => void
 }
@@ -38,10 +42,12 @@ interface Props {
 export function DashboardPage({
   onNavigate,
   onOpenStats,
+  onOpenDeals,
   onCartCountChange,
   onDemoModeChange,
 }: Props) {
   const [data, setData] = useState<DashboardResponse | null>(null)
+  const [deals, setDeals] = useState<DealsOverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
   const [startingDemo, setStartingDemo] = useState(false)
@@ -53,8 +59,12 @@ export function DashboardPage({
   const load = async () => {
     try {
       setError(null)
-      const res = await api.getDashboard()
+      const [res, dealsRes] = await Promise.all([
+        api.getDashboard(),
+        api.getDealsOverview().catch(() => null),
+      ])
       setData(res)
+      setDeals(dealsRes)
       onCartCountChange?.(res.live_cart_item_count)
       onDemoModeChange?.(res.demo_mode)
     } catch (err) {
@@ -427,6 +437,51 @@ export function DashboardPage({
           positive={metrics.positive_drivers}
           negative={metrics.negative_drivers}
         />
+      )}
+
+      {/* Local Supermarket Deals Teaser */}
+      {deals && onOpenDeals && (
+        <section className="bg-white border border-[#E5E4DF] rounded-2xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0 flex-1">
+            <div className="w-9 h-9 rounded-xl bg-[#2E7D5B]/10 text-[#2E7D5B] flex items-center justify-center shrink-0 mt-0.5">
+              <Tag className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-[11px] font-medium text-zinc-500 flex items-center gap-1.5 flex-wrap">
+                <span>Supermarkt-Prospekte in deiner Nähe</span>
+                {deals.config.configured && (
+                  <span className="inline-flex items-center gap-0.5 text-zinc-400">
+                    · <MapPin className="w-3 h-3" /> {deals.config.postal_code}
+                  </span>
+                )}
+              </div>
+              <div className="text-sm font-semibold text-[#18181B]">
+                {deals.recommendation_headline}
+              </div>
+              {deals.recommended_supermarket ? (
+                <p className="text-xs text-zinc-500 tabular-nums">
+                  {deals.recommended_supermarket.matched_product_count} Treffer aus deinem
+                  Kaufverhalten · {deals.recommended_supermarket.distance_km.toFixed(1)} km ·{' '}
+                  {formatEuro(deals.recommended_supermarket.fuel_cost_cents)} Sprit ·{' '}
+                  {Math.round(deals.recommended_supermarket.total_duration_minutes)} Min. gesamt
+                </p>
+              ) : (
+                <p className="text-xs text-zinc-500">
+                  PLZ eingeben und aktuelle Prospekte gegen deine Picnic-Preise abgleichen.
+                </p>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenDeals}
+            className="shrink-0 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#18181B] hover:bg-zinc-800 text-white text-xs font-medium transition cursor-pointer"
+          >
+            {deals.config.configured ? 'Angebote & Prospekte' : 'Standort einrichten'}
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </section>
       )}
 
       {/* 8-Week Trend */}

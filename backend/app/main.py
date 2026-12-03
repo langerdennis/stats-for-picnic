@@ -14,12 +14,14 @@ from sqlalchemy.orm import Session
 
 from app.api.auth_oidc import router as auth_oidc_router
 from app.api.auth_settings import router as auth_settings_router
+from app.api.deals_routes import router as deals_router
 from app.api.mealie_routes import router as mealie_router
 from app.api.picnic_routes import router as picnic_router
 from app.api.tesserae_routes import router as tesserae_router
 from app.config import APP_VERSION, get_settings
 from app.db import create_all_tables, get_db, get_session_factory, init_db_engine
 from app.schemas import HealthResponse
+from app.services.deals_service import seed_demo_deals_data, sync_brochures_and_match
 from app.services.enrichment import enrich_pending_products
 from app.services.mealie_service import is_mealie_configured, seed_demo_mealie_data, sync_mealie
 from app.services.oidc_service import (
@@ -36,6 +38,7 @@ from app.services.picnic_service import (
     sync_picnic,
 )
 from app.services.settings_store import (
+    get_effective_deals_config,
     get_effective_oidc_config,
     get_effective_sync_interval_minutes,
     is_demo_mode,
@@ -98,6 +101,26 @@ async def _periodic_sync_loop() -> None:
                         await sync_mealie(session)
                     except Exception as exc:
                         logger.warning("Scheduled Mealie sync failed: %s", exc)
+
+                deals_cfg = get_effective_deals_config(session)
+                if deals_cfg["configured"]:
+                    from datetime import UTC, datetime, timedelta
+
+                    last_sync_raw = deals_cfg.get("last_sync_at")
+                    should_sync_deals = True
+                    if isinstance(last_sync_raw, str) and last_sync_raw:
+                        try:
+                            last_dt = datetime.fromisoformat(last_sync_raw)
+                            if last_dt.tzinfo is None:
+                                last_dt = last_dt.replace(tzinfo=UTC)
+                            should_sync_deals = (datetime.now(UTC) - last_dt) >= timedelta(hours=24)
+                        except ValueError:
+                            should_sync_deals = True
+                    if should_sync_deals:
+                        try:
+                            await sync_brochures_and_match(session)
+                        except Exception as exc:
+                            logger.warning("Scheduled brochure deals sync failed: %s", exc)
         except Exception as exc:
             logger.exception("Periodic sync loop iteration failed: %s", exc)
         finally:
@@ -116,6 +139,7 @@ async def lifespan(app: FastAPI):
         if effective_demo:
             seed_demo_picnic_data(session)
             seed_demo_mealie_data(session)
+            seed_demo_deals_data(session)
     finally:
         session.close()
 
@@ -179,6 +203,7 @@ def create_app() -> FastAPI:
     app.include_router(auth_settings_router)
     app.include_router(picnic_router)
     app.include_router(mealie_router)
+    app.include_router(deals_router)
     app.include_router(tesserae_router)
 
     static_dir = _resolve_static_dir()

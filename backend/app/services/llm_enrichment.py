@@ -8,6 +8,8 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.schemas import (
+    LLMOfferMatchBatchResponse,
+    LLMOfferMatchItem,
     LLMProductBatchResponse,
     LLMProductClassification,
     LLMRecipeScoreResponse,
@@ -420,3 +422,74 @@ async def test_llm_connection(
         "sample_bucket": items[0].bucket if items else None,
         "sample_nova": items[0].nova_group if items else None,
     }
+
+
+OFFER_MATCH_BATCH_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["matches"],
+    "properties": {
+        "matches": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["offer_id", "picnic_id", "match_type", "confidence", "reason"],
+                "properties": {
+                    "offer_id": {"type": "integer"},
+                    "picnic_id": {"type": ["string", "null"]},
+                    "match_type": {
+                        "type": "string",
+                        "enum": ["exact", "similar", "category", "none"],
+                    },
+                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "reason": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+
+async def match_offers_with_llm(
+    offers: list[dict[str, Any]],
+    picnic_catalog: list[dict[str, Any]],
+    *,
+    base_url: str,
+    api_key: str,
+    model: str,
+    use_responses_api: bool = True,
+    client: httpx.AsyncClient | None = None,
+) -> list[LLMOfferMatchItem]:
+    """Semantically match supermarket brochure offers against the user's Picnic purchase history."""
+    if not offers or not picnic_catalog:
+        return []
+
+    system_prompt = (
+        "Du vergleichst deutsche Supermarkt-Prospektangebote mit dem persönlichen Picnic-Einkaufskatalog eines Haushalts. "
+        "Ordne jedem Angebot genau das am besten passende Picnic-Produkt (picnic_id) zu, falls es sich um das gleiche "
+        "oder ein direkt gleichwertiges Ersatzprodukt (z. B. Eigenmarke statt Marke) handelt. "
+        "Vermeide Falschzuordnungen (z. B. Ketchup ist KEINE Tomate, Schokomilch ist KEINE Vollmilch). "
+        "Wenn kein Produkt wirklich passt, setze picnic_id auf null und match_type auf 'none'. "
+        "Antworte ausschließlich als gültiges json Objekt."
+    )
+    user_prompt = (
+        "Ordne die folgenden Prospektangebote dem Picnic-Katalog als json zu.\n\n"
+        f"Picnic-Katalog:\n{json.dumps(picnic_catalog[:80], ensure_ascii=False)}\n\n"
+        f"Prospektangebote:\n{json.dumps(offers[:30], ensure_ascii=False)}"
+    )
+
+    result = await _structured_llm_call(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        use_responses_api=use_responses_api,
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        schema_name="offer_match_batch",
+        json_schema=OFFER_MATCH_BATCH_JSON_SCHEMA,
+        model_cls=LLMOfferMatchBatchResponse,
+        client=client,
+    )
+    return result.matches
+

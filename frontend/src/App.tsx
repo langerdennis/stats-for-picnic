@@ -29,15 +29,23 @@ const NAV_ITEMS: { key: TabKey; label: string; icon: typeof LayoutGrid }[] = [
   { key: 'settings', label: 'Einstellungen', icon: Settings },
 ]
 
-function readRouteFromHash(): { tab: TabKey; historySub: 'deliveries' | 'stats' } {
+function readRouteFromHash(): {
+  tab: TabKey
+  historySub: 'deliveries' | 'stats'
+  productsSub: 'catalog' | 'deals'
+} {
   const raw = window.location.hash.replace(/^#\/?/, '').trim()
   if (raw === 'stats') {
-    return { tab: 'history', historySub: 'stats' }
+    return { tab: 'history', historySub: 'stats', productsSub: 'catalog' }
+  }
+  if (raw === 'deals') {
+    return { tab: 'products', historySub: 'deliveries', productsSub: 'deals' }
   }
   const candidate = raw as TabKey
   return {
     tab: VALID_TABS.includes(candidate) ? candidate : 'dashboard',
     historySub: 'deliveries',
+    productsSub: 'catalog',
   }
 }
 
@@ -45,18 +53,29 @@ export default function App() {
   const initialRoute = readRouteFromHash()
   const [tab, setTab] = useState<TabKey>(initialRoute.tab)
   const [historySub, setHistorySub] = useState<'deliveries' | 'stats'>(initialRoute.historySub)
+  const [productsSub, setProductsSub] = useState<'catalog' | 'deals'>(initialRoute.productsSub)
   const [cartCount, setCartCount] = useState<number>(0)
   const [demoMode, setDemoMode] = useState<boolean>(false)
   const [picnicReauth, setPicnicReauth] = useState<boolean>(false)
   const [oidc, setOidc] = useState<OIDCStatus | null>(null)
   const [oidcChecking, setOidcChecking] = useState(true)
 
-  const navigate = (next: TabKey, sub?: 'deliveries' | 'stats') => {
+  const navigate = (
+    next: TabKey,
+    sub?: 'deliveries' | 'stats' | 'catalog' | 'deals',
+  ) => {
     setTab(next)
     if (next === 'history') {
-      const nextSub = sub ?? 'deliveries'
+      const nextSub = sub === 'stats' ? 'stats' : 'deliveries'
       setHistorySub(nextSub)
       const targetHash = nextSub === 'stats' ? '#stats' : '#history'
+      if (window.location.hash !== targetHash) {
+        window.history.pushState(null, '', targetHash)
+      }
+    } else if (next === 'products') {
+      const nextSub = sub === 'deals' ? 'deals' : 'catalog'
+      setProductsSub(nextSub)
+      const targetHash = nextSub === 'deals' ? '#deals' : '#products'
       if (window.location.hash !== targetHash) {
         window.history.pushState(null, '', targetHash)
       }
@@ -74,6 +93,7 @@ export default function App() {
       const route = readRouteFromHash()
       setTab(route.tab)
       setHistorySub(route.historySub)
+      setProductsSub(route.productsSub)
     }
     const onOidcRequired = () => {
       setOidc((prev) => ({
@@ -278,6 +298,7 @@ export default function App() {
           <DashboardPage
             onNavigate={navigate}
             onOpenStats={() => navigate('history', 'stats')}
+            onOpenDeals={() => navigate('products', 'deals')}
             onCartCountChange={setCartCount}
             onDemoModeChange={setDemoMode}
           />
@@ -290,7 +311,13 @@ export default function App() {
             onCartCountChange={setCartCount}
           />
         )}
-        {tab === 'products' && <ProductsPage onCartCountChange={setCartCount} />}
+        {tab === 'products' && (
+          <ProductsPage
+            initialSubTab={productsSub}
+            onSubTabChange={(sub) => navigate('products', sub)}
+            onCartCountChange={setCartCount}
+          />
+        )}
         {tab === 'settings' && <SettingsPage onDemoModeChange={setDemoMode} />}
       </main>
 
